@@ -4,7 +4,7 @@ Voice chat for Calcite servers. Players who have the [Simple Voice Chat](https:/
 
 **Earshot is unofficial. It isn't made by, endorsed by or affiliated with the author of Simple Voice Chat.** It's its own implementation of the server side of the protocol.
 
-**Players need the Simple Voice Chat mod** (2.7.x). Players without it can play as usual, unless you turn `force_voice_chat` on.
+**Players need the Simple Voice Chat mod** (2.7.x; for 2.6.x, such as the current 26.4.1 release, set `backwards_compatibility = true` in the config). Players without it can play as usual, unless you turn `force_voice_chat` on.
 
 ## What works
 
