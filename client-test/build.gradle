@@ -1,0 +1,55 @@
+// A Fabric client with the real Simple Voice Chat mod and a client game test that joins a running
+// server. Minecraft and the mod are downloaded from their official sources when it runs; neither is
+// part of this repository or of anything it publishes.
+
+plugins {
+    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+repositories {
+    maven {
+        url = 'https://api.modrinth.com/maven'
+        content { includeGroup 'maven.modrinth' }
+    }
+}
+
+// -Prole=A or B: which of the two players this client is.
+def role = providers.gradleProperty('role').getOrElse('A')
+
+loom {
+    runs {
+        configureEach {
+            vmArgs "-Dearshot.role=${role}", "-Dearshot.server=127.0.0.1:25996",
+                    // The server is Calcite, not the game's test server the gametest API syncs with.
+                    "-Dfabric.client.gametest.disableNetworkSynchronizer=true"
+        }
+    }
+}
+
+fabricApi {
+    configureTests {
+        createSourceSet = true
+        modId = 'earshot-client-test'
+        enableGameTests = false
+        enableClientGameTests = true
+        eula = true
+        username = "Player${role}"
+        // The mod's settings are put in the run directory before the run.
+        clearRunDirectory = false
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
+    if (providers.gradleProperty('svcJar').present) {
+        implementation files(providers.gradleProperty('svcJar').get())
+    } else {
+        implementation "maven.modrinth:simple-voice-chat:${svc_version}"
+    }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(25) }
+}

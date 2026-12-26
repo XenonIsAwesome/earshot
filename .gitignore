@@ -1,2 +1,4 @@
 run/
 *.calcite
+.gradle/
+client-test/build/
