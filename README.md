@@ -1,3 +1,5 @@
+<img src="plugin/assets/icon.png" alt="Earshot logo" width="128" align="right">
+
 # Earshot
 
 Voice chat for [Calcite](https://github.com/ellipog/calcite) Minecraft servers. Players who have
