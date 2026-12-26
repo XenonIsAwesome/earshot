@@ -57,6 +57,8 @@ pub struct Record {
     pub muted: bool
     pub disabled: bool
     pub group: Uuid?
+    /// Whose eyes they look through, which the server doesn't say again.
+    pub camera: Uuid? = none
 }
 
 struct Secret {
@@ -201,17 +203,19 @@ impl Core {
         if let s = mut self.sessions.find(id) {
             s.at = at
             s.spectator = spectator
-            if not spectator {
-                s.camera = none
-            }
+        }
+        if not spectator {
+            self.watch(id, none)
         }
     }
 
     /// Whose eyes a player looks through.
     pub fn watch(mut self, id: Uuid, camera: Uuid?) {
-        if let s = mut self.sessions.find(id) {
-            s.camera = camera
+        if not self.sessions.contains(id) or self.sessions[id].camera == camera {
+            return
         }
+        self.sessions[id].camera = camera
+        self.out.push(Action.Persist(id))
     }
 
     pub fn permissions(mut self, id: Uuid, perms: Perms) {
@@ -841,7 +845,7 @@ impl Core {
     pub fn record(self, id: Uuid) -> Record? {
         let s = self.sessions.find(id) else return none
         let compat = s.compat else return none
-        return some(Record { compat: compat, muted: s.state.muted, disabled: s.state.disabled, group: s.state.group })
+        return some(Record { compat: compat, muted: s.state.muted, disabled: s.state.disabled, group: s.state.group, camera: s.camera })
     }
 
     pub fn restore_group(mut self, group: own Group) {
@@ -864,6 +868,9 @@ impl Core {
             if self.config.enable_groups and self.groups.contains(g) {
                 self.sessions[id].state.group = some(g)
             }
+        }
+        if self.sessions[id].spectator {
+            self.sessions[id].camera = record.camera
         }
     }
 

@@ -866,3 +866,27 @@ fn a_secret_waits_for_the_channels_to_be_announced() {
     core.tick(7100)
     take_secret(mut b, core.take())
 }
+
+@test
+fn whom_a_spectator_watches_is_saved() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    core.place(a.who, at(0.0), true)
+    _ = core.take()
+    core.watch(a.who, some(b.who))
+    assert(core.take().len() == 1)
+    // Seeing the same again saves nothing.
+    core.watch(a.who, some(b.who))
+    assert(core.take().is_empty())
+    let record = core.record(a.who)!
+    assert(record.camera == some(b.who))
+    var next = server(Config {})
+    next.join(a.who, String("a"), Perms {}, 0)
+    next.place(a.who, at(0.0), true)
+    next.restore(a.who, record)
+    assert(next.record(a.who)!.camera == some(b.who))
+    // Out of spectator mode, they watch nobody.
+    next.place(a.who, at(0.0), false)
+    assert(next.record(a.who)!.camera == none)
+}

@@ -211,7 +211,11 @@ impl Instance {
             if m.contains(String("group")) {
                 group = Uuid.parse(text_of(m, "group"))
             }
-            self.core.restore(id, Record { compat: i32.wrap(number_of(m, "compat")), muted: number_of(m, "muted") != 0, disabled: number_of(m, "disabled") != 0, group: group })
+            var camera: Uuid? = none
+            if m.contains(String("camera")) {
+                camera = Uuid.parse(text_of(m, "camera"))
+            }
+            self.core.restore(id, Record { compat: i32.wrap(number_of(m, "compat")), muted: number_of(m, "muted") != 0, disabled: number_of(m, "disabled") != 0, group: group, camera: camera })
             if self.core.available {
                 self.core.resume()
             }
@@ -488,6 +492,9 @@ impl Instance {
                 m.insert(String("disabled"), Tag.Byte(if record.disabled { 1 } else { 0 }))
                 if let group = record.group {
                     m.insert(String("group"), Tag.String("{group}"))
+                }
+                if let camera = record.camera {
+                    m.insert(String("camera"), Tag.String("{camera}"))
                 }
                 try c.data_write(DATA_OWNER_PLAYER, handle, LIFETIME_SESSION, String("session"), to_bytes(Tag.Compound(m)))
             },

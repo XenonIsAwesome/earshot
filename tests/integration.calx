@@ -622,6 +622,17 @@ fn other_settings(w: mut World, s: Server) ! String {
     try w.run(800)
     try talk(mut w, a, 43)
     try check(hears(w, b, TYPE_GROUP_SOUND, a) and silent(w, 2), "a spectator watching Bob is heard only by Bob")
+    // The server doesn't say again whom Alice watches, so a reload has to remember.
+    let watching = w.clients[a].secrets
+    try s.console(String("plugin reload earshot"))
+    let again = w.now() + 15000
+    while w.clients[a].secrets == watching {
+        try step(mut w, again, "a secret after the second reload")
+    }
+    try wait_connected(mut w, [a, b, 2usize, six, five].to_list())
+    try w.run(800)
+    try talk(mut w, a, 45)
+    try check(hears(w, b, TYPE_GROUP_SOUND, a) and silent(w, 2), "still heard only by Bob after a reload")
     try s.console(String("spectate"))
     try s.console(String("gamemode creative Alice"))
     // A client can't pass itself off as looking through someone's eyes: a short payload of its
