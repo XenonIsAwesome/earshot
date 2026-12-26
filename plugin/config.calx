@@ -27,6 +27,7 @@ pub struct Config {
     pub allow_pings: bool = true
     pub backwards_compatibility: bool = false
     pub kick_message: String = "This server requires the Simple Voice Chat mod."
+    pub mod_required_message: String = "You need the Simple Voice Chat mod to do that."
     pub incompatible_message: String = "Your version of Simple Voice Chat doesn't work with this server. Install a version with compatibility \{version\}."
     pub rate_limit_message: String = "Kicked for sending voice chat data too fast."
 }
@@ -89,6 +90,7 @@ backwards_compatibility = false
 
 # Messages shown to players. {version} in incompatible_message is the compatibility version needed.
 kick_message = "This server requires the Simple Voice Chat mod."
+mod_required_message = "You need the Simple Voice Chat mod to do that."
 incompatible_message = "Your version of Simple Voice Chat doesn't work with this server. Install a version with compatibility {version}."
 rate_limit_message = "Kicked for sending voice chat data too fast."
 "#
@@ -218,6 +220,7 @@ pub fn read(text: String) -> (Config, List<String>) {
         allow_pings: s.flag("allow_pings", d.allow_pings),
         backwards_compatibility: s.flag("backwards_compatibility", d.backwards_compatibility),
         kick_message: s.text("kick_message", d.kick_message),
+        mod_required_message: s.text("mod_required_message", d.mod_required_message),
         incompatible_message: s.text("incompatible_message", d.incompatible_message),
         rate_limit_message: s.text("rate_limit_message", d.rate_limit_message),
     }

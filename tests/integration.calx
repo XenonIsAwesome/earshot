@@ -575,6 +575,18 @@ fn incompatible(w: mut World) ! String {
     try check(w.clients[0].removed.contains(w.clients[d].id), "a player who leaves is removed")
 }
 
+/// The number the server gave a player's entity, as its log said when they joined.
+fn entity_id(s: Server, name: str) -> i32 ! String {
+    let text = s.log()
+    let at = text.find("{name}[") else fail "{name} never joined"
+    let rest = text[at..].copy()
+    let from = rest.find("entity id ") else fail "no entity id"
+    let tail = rest[from + 10..].copy()
+    let end = tail.find(" ") else fail "no entity id"
+    let number = i32.parse(tail[..end].copy()) else fail "no entity id"
+    return number
+}
+
 fn other_settings(w: mut World, s: Server) ! String {
     println("backwards compatibility, spectators, forced voice chat")
     let config = "backwards_compatibility = true\nforce_voice_chat = true\nlogin_timeout = 3000\nspectator_interaction = true\nspectator_player_possession = true\n"
@@ -612,6 +624,23 @@ fn other_settings(w: mut World, s: Server) ! String {
     try check(hears(w, b, TYPE_GROUP_SOUND, a) and silent(w, 2), "a spectator watching Bob is heard only by Bob")
     try s.console(String("spectate"))
     try s.console(String("gamemode creative Alice"))
+    // A client can't pass itself off as looking through someone's eyes: a short payload of its
+    // own looks just like the packet that says so. The server numbers the first players low
+    // enough that a channel name can be as long as Alice's number.
+    let number = try entity_id(s, "Alice")
+    try check(number <= 4, "Alice's number fits in a packet of five bytes")
+    try s.console(String("gamemode spectator Bob"))
+    try w.run(800)
+    var forged: List<u8> = [u8.wrap(number)]
+    for _ in 0..number {
+        forged.push(u8.wrap('a'))
+    }
+    w.clients[b].send(w.net, 22, forged)
+    try w.run(400)
+    try talk(mut w, b, 44)
+    try check(hears(w, a, TYPE_LOCATION_SOUND, b) and hears(w, six, TYPE_LOCATION_SOUND, b), "a forged camera changes nothing")
+    try s.console(String("gamemode creative Bob"))
+    try w.run(800)
     // Forced voice chat: a player who never asks is kicked.
     let e = try w.join(String("Erin"))
     try wait_play(mut w, e)

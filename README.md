@@ -93,7 +93,7 @@ reload.
 | `broadcast_range` | -1.0 | How far sound packets are sent; -1 is as far as they're heard |
 | `allow_pings` | true | Answer the server list voice ping |
 | `backwards_compatibility` | false | Let the 2.5 and 2.6 versions of the mod connect |
-| `kick_message`, `incompatible_message`, `rate_limit_message` | | The messages players see |
+| `kick_message`, `mod_required_message`, `incompatible_message`, `rate_limit_message` | | The messages players see |
 
 ## Commands
 

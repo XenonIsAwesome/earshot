@@ -18,6 +18,14 @@ notes = "The first release."
 description_file = "assets/description.md"
 commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [password]", "/voicechat leave"]
 
+# Earshot does the server side of another project's mod, so the store lists it as a port.
+[directory.port]
+upstream = "Simple Voice Chat"
+project_page = "https://modrinth.com/plugin/simple-voice-chat"
+authors = ["Max Henkel"]
+maintainers = ["XenonIsAwesome"]
+license_or_permission = "MIT. An independent implementation of the protocol with no code or assets of Simple Voice Chat, which is All Rights Reserved. Not affiliated with or endorsed by its author."
+
 [[directory.compatibility]]
 mc_version = "26.4.1"
 protocol = 779

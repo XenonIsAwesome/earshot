@@ -2,7 +2,7 @@
 // server loads the plugin and on the network thread; the voice server itself lives in the
 // plugin's live instance (instance.calx), and what it does is decided in core.calx.
 
-import calcite.{AbiError, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_LIVE, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CAP_LIVE, CAP_UDP_LISTEN, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, GlobalCtx, LOG_LEVEL_ERROR, MESSAGE_TARGET_GLOBAL, NetCtx, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_OP_LEVEL_2, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY}
+import calcite.{AbiError, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_LIVE, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CAP_LIVE, CAP_UDP_LISTEN, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, GlobalCtx, LOG_LEVEL_ERROR, MESSAGE_TARGET_GLOBAL, NetCtx, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_OP_LEVEL_2, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Subscription}
 import calcite.abi
 import calcite.attrs.{plugin}
 import calcite.kit.{Part, arg_spec, command_spec}
@@ -52,7 +52,7 @@ impl Part for VoicePart {
             return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
         }
         if kind == CALL_KIND_PACKET {
-            if let err(e) = intercepted(NetCtx { token: token }) {
+            if let err(e) = intercepted(NetCtx { token: token }, Subscription { raw: target }) {
                 log_error(token, "intercepted packet: {e.name()}")
             }
             return some(0)
@@ -90,17 +90,19 @@ fn forward(net: NetCtx, channel: String, data: List<u8>) ! AbiError {
     try net.message_send(MESSAGE_TARGET_GLOBAL, 0, PAYLOAD_MESSAGE, w.out, 0)
 }
 
-/// One of the two packets the plugin watches: a camera change is a VarInt, five bytes at most, and
-/// a payload is longer, as it starts with its channel's name.
-fn intercepted(net: NetCtx) ! AbiError {
+/// One of the two packets the plugin watches. A client's payload can be made to look just like a
+/// camera change, so they're told apart by what Calcite knows: only an interception of what the
+/// server sends can be turned on for a connection.
+fn intercepted(net: NetCtx, watched: Subscription) ! AbiError {
     let body = try net.packet_read()
-    if body.len() <= 5 {
-        try camera(net, body)
-    } else if announces_voice(body) {
-        let player = try net.connection_player(Connection { raw: CURRENT_CONNECTION })
-        var w = Writer {}
-        w.long(i64.wrap(player.raw))
-        try net.message_send(MESSAGE_TARGET_GLOBAL, 0, ANNOUNCED_MESSAGE, w.out, 0)
+    match net.packet_intercept_for(watched, CURRENT_CONNECTION, true) {
+        ok => try camera(net, body),
+        err(_) => if announces_voice(body) {
+            let player = try net.connection_player(Connection { raw: CURRENT_CONNECTION })
+            var w = Writer {}
+            w.long(i64.wrap(player.raw))
+            try net.message_send(MESSAGE_TARGET_GLOBAL, 0, ANNOUNCED_MESSAGE, w.out, 0)
+        },
     }
 }
 

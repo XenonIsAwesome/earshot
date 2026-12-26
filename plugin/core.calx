@@ -6,7 +6,7 @@ module core
 import config.{Config}
 import crypto.{Cipher, KEY_LEN, nonce, random, random_uuid, same}
 import groups.{Group, kind_of, valid_name, valid_password}
-import messages.{GROUPS_OFF, LEFT_GROUP, MAY_NOT_LISTEN, MAY_NOT_SPEAK, NEED_MOD, NOT_IN_GROUP, NO_PERMISSION, NO_SUCH_GROUP, PLAYERS_ONLY, Span, UNAVAILABLE, WRONG_PASSWORD, argument, error, plain}
+import messages.{GROUPS_OFF, LEFT_GROUP, MAY_NOT_LISTEN, MAY_NOT_SPEAK, NOT_IN_GROUP, NO_PERMISSION, NO_SUCH_GROUP, PLAYERS_ONLY, Span, UNAVAILABLE, WRONG_PASSWORD, argument, error, plain}
 import proto.{CH_ADD_GROUP, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_JOINED_GROUP, CH_LEAVE_GROUP, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_REMOVE_GROUP, CH_REMOVE_STATE, CH_REQUEST_SECRET, CH_SECRET, CH_SET_GROUP, CH_STATE, CH_STATES, CH_UPDATE_STATE, COMPAT_2_5, COMPAT_2_6, COMPAT_VERSION, ClientPacket, MAX_OPUS, PlayerState, SecretInfo, Sound, decode_client_packet, decode_client_state, decode_create_group, decode_request_secret, decode_set_group, decode_update_state, encode_authenticate_ack, encode_connection_check_ack, encode_group, encode_group_sound, encode_joined_group, encode_keep_alive, encode_location_sound, encode_ping, encode_player_sound, encode_secret, encode_state, encode_states, encode_uuid, open_client_envelope, ping_id, server_envelope}
 import ratelimit.{RateLimiter}
 import routing.{Heard, Ranges, Spot, Voice, route}
@@ -913,7 +913,8 @@ impl Core {
             return none
         }
         if self.sessions[id].compat == none {
-            self.refuse(caller, NEED_MOD)
+            let text = self.config.mod_required_message.copy()
+            self.report(caller.id, error(text), true)
             return none
         }
         return some(id)
