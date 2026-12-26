@@ -1,0 +1,9 @@
+import core.{Core}
+import config.{read}
+
+@test
+fn builds() {
+    let (c, _) = read(String())
+    let core = Core.new(c)
+    assert(not core.available)
+}

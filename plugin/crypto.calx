@@ -1,0 +1,81 @@
+module crypto
+
+// The voice connection's cryptography, on std.crypto: keys, IVs and the server's nonce key come
+// from the operating system's random source, never from the server's seeded streams, so no key and
+// IV pair repeats, restarts and reloads included.
+
+import aes.{Aes128}
+import std.bytes.{put_u64_be}
+import std.crypto.{AesGcm, compare_digest, random_bytes}
+import std.hash.{hmac_sha256}
+import std.uuid.{Uuid}
+
+pub const KEY_LEN: usize = 16
+pub const IV_LEN: usize = 12
+pub const TAG_LEN: usize = 16
+
+pub fn random(n: usize) -> List<u8> {
+    return random_bytes(n)
+}
+
+pub fn random_uuid() -> Uuid {
+    return Uuid.random()
+}
+
+/// A connection's cipher. Clients of compatibility version 18 use AES-CBC, all others AES-GCM.
+pub struct Cipher {
+    gcm: AesGcm
+    cbc: Aes128? = none
+}
+
+impl Cipher {
+    pub fn new(key: List<u8>, legacy_cbc: bool = false) -> Cipher ! String {
+        if key.len() != KEY_LEN {
+            fail "a voice secret is 16 bytes"
+        }
+        var cbc: Aes128? = none
+        if legacy_cbc {
+            cbc = some(try Aes128.new(key.copy()))
+        }
+        return Cipher { gcm: AesGcm.new(key), cbc: cbc }
+    }
+
+    /// The IV and what it sealed.
+    pub fn seal(self, plain: List<u8>) -> List<u8> {
+        if let block = self.cbc {
+            let iv = random_bytes(16)
+            var out = iv.copy()
+            out.extend(block.encrypt_cbc(iv, plain))
+            return out
+        }
+        let iv = random_bytes(IV_LEN)
+        var out = iv.copy()
+        out.extend(self.gcm.encrypt(iv, plain))
+        return out
+    }
+
+    pub fn open(self, sealed: List<u8>) -> List<u8>? {
+        if let block = self.cbc {
+            if sealed.len() < 32 {
+                return none
+            }
+            return block.decrypt_cbc(sealed[..16].copy(), sealed[16..].copy())
+        }
+        if sealed.len() < IV_LEN + TAG_LEN {
+            return none
+        }
+        return self.gcm.decrypt(sealed[..IV_LEN].copy(), sealed[IV_LEN..].copy())
+    }
+}
+
+/// The nonce a connection check must give back from the same endpoint: a keyed hash of the
+/// connection and the endpoint's routing label.
+pub fn nonce(server_key: List<u8>, connection: Uuid, peer: u64) -> List<u8> {
+    var message = connection.to_bytes()
+    put_u64_be(mut message, peer)
+    return hmac_sha256(server_key, message)[..16].copy()
+}
+
+pub fn same(a: List<u8>, b: List<u8>) -> bool {
+    return compare_digest(a, b)
+}

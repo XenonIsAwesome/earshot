@@ -1,0 +1,6 @@
+id = "earshot"
+name = "Earshot"
+version = "1.0.0"
+api_version = "1.22"
+protocol = [779]
+capabilities = ["live", "udp_listen", "modded_clients", "commands", "persistence", "raw_packets"]

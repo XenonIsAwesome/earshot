@@ -1,0 +1,7 @@
+[package]
+name = "earshot"
+version = "1.0.0"
+allow_unsafe_modules = ["calcite.abi", "clock"]
+
+[dependencies]
+calcite = { path = "../run/sdk" }

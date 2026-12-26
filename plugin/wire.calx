@@ -1,0 +1,190 @@
+module wire
+
+// Minecraft's FriendlyByteBuf forms: big-endian numbers, VarInts, VarInt-prefixed strings
+// and byte arrays, and UUIDs as two 64-bit halves. Nothing here needs a server.
+
+import std.bytes.{f32_be, f64_be, put_f32_be, put_f64_be, put_u16_be, put_u32_be, put_u64_be, u16_be, u32_be, u64_be}
+import std.uuid.{Uuid}
+
+pub struct Writer {
+    pub out: List<u8> = []
+}
+
+impl Writer {
+    pub fn byte(mut self, v: u8) {
+        self.out.push(v)
+    }
+
+    pub fn flag(mut self, v: bool) {
+        self.out.push(if v { 1 } else { 0 })
+    }
+
+    pub fn short(mut self, v: u16) {
+        put_u16_be(mut self.out, v)
+    }
+
+    pub fn int(mut self, v: i32) {
+        put_u32_be(mut self.out, u32.wrap(v))
+    }
+
+    pub fn long(mut self, v: i64) {
+        put_u64_be(mut self.out, u64.wrap(v))
+    }
+
+    pub fn float(mut self, v: f32) {
+        put_f32_be(mut self.out, v)
+    }
+
+    pub fn double(mut self, v: f64) {
+        put_f64_be(mut self.out, v)
+    }
+
+    pub fn varint(mut self, v: u32) {
+        var x = v
+        while x >= 128 {
+            self.out.push(u8.wrap(x & 127) | 128)
+            x = x >> 7
+        }
+        self.out.push(u8.wrap(x))
+    }
+
+    pub fn raw(mut self, v: List<u8>) {
+        self.out.extend(v.copy())
+    }
+
+    pub fn array(mut self, v: List<u8>) {
+        self.varint(u32.wrap(v.len()))
+        self.raw(v)
+    }
+
+    pub fn utf(mut self, v: String) {
+        self.array(v.to_bytes())
+    }
+
+    pub fn uuid(mut self, v: Uuid) {
+        put_u64_be(mut self.out, v.high)
+        put_u64_be(mut self.out, v.low)
+    }
+}
+
+/// Reads over bytes it doesn't trust: every read says when it runs past the end.
+pub struct Reader {
+    pub data: List<u8>
+    pub at: usize = 0
+}
+
+impl Reader {
+    pub fn left(self) -> usize {
+        return self.data.len() - self.at
+    }
+
+    fn need(self, n: usize) ! String {
+        if n > self.left() {
+            fail "ran out of bytes"
+        }
+    }
+
+    pub fn byte(mut self) -> u8 ! String {
+        try self.need(1)
+        let v = self.data[self.at]
+        self.at += 1
+        return v
+    }
+
+    pub fn flag(mut self) -> bool ! String {
+        return (try self.byte()) != 0
+    }
+
+    pub fn short(mut self) -> u16 ! String {
+        try self.need(2)
+        let v = u16_be(self.data, self.at)
+        self.at += 2
+        return v
+    }
+
+    pub fn int(mut self) -> i32 ! String {
+        try self.need(4)
+        let v = u32_be(self.data, self.at)
+        self.at += 4
+        return i32.wrap(v)
+    }
+
+    pub fn long(mut self) -> i64 ! String {
+        try self.need(8)
+        let v = u64_be(self.data, self.at)
+        self.at += 8
+        return i64.wrap(v)
+    }
+
+    pub fn float(mut self) -> f32 ! String {
+        try self.need(4)
+        let v = f32_be(self.data, self.at)
+        self.at += 4
+        return v
+    }
+
+    pub fn double(mut self) -> f64 ! String {
+        try self.need(8)
+        let v = f64_be(self.data, self.at)
+        self.at += 8
+        return v
+    }
+
+    pub fn varint(mut self) -> u32 ! String {
+        var v = 0u32
+        for i in 0u32..5u32 {
+            let b = try self.byte()
+            v |= u32(b & 127) << (7 * i)
+            if b < 128 {
+                return v
+            }
+        }
+        fail "VarInt too long"
+    }
+
+    pub fn raw(mut self, n: usize) -> List<u8> ! String {
+        try self.need(n)
+        let v = self.data[self.at..self.at + n].copy()
+        self.at += n
+        return v
+    }
+
+    /// A byte array of at most `most` bytes.
+    pub fn array(mut self, most: usize) -> List<u8> ! String {
+        let n = usize(try self.varint())
+        if n > most {
+            fail "array of {n} bytes, over {most}"
+        }
+        return try self.raw(n)
+    }
+
+    /// A string of at most `most` UTF-16 units, as Java counts them.
+    pub fn utf(mut self, most: usize) -> String ! String {
+        let bytes = try self.array(most * 3)
+        let s = String.from_utf8(bytes) else fail "not UTF-8"
+        if utf16_len(s) > most {
+            fail "string over {most} characters"
+        }
+        return s
+    }
+
+    pub fn uuid(mut self) -> Uuid ! String {
+        let high = u64.wrap(try self.long())
+        let low = u64.wrap(try self.long())
+        return Uuid.new(high, low)
+    }
+}
+
+/// How long a string is in Java: code points beyond the basic plane count twice.
+pub fn utf16_len(s: String) -> usize {
+    var n = 0usize
+    for b in s.to_bytes() {
+        if (b & 0xC0) != 0x80 {
+            n += 1
+        }
+        if b >= 0xF0 {
+            n += 1
+        }
+    }
+    return n
+}

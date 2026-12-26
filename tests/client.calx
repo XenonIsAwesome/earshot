@@ -1,0 +1,605 @@
+module client
+
+// A player without a window that speaks enough Minecraft to join, and the whole of Simple Voice
+// Chat's client side: the plugin channels and the encrypted datagrams.
+
+import earshot.crypto.{Cipher}
+import earshot.proto.{ClientPacket, CH_ADD_GROUP, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_JOINED_GROUP, CH_LEAVE_GROUP, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_REMOVE_GROUP, CH_REMOVE_STATE, CH_REQUEST_SECRET, CH_SECRET, CH_SET_GROUP, CH_STATE, CH_STATES, CH_UPDATE_STATE, COMPAT_2_5, COMPAT_VERSION, CreateGroup, GroupInfo, JoinGroup, PlayerState, SecretInfo, TYPE_AUTHENTICATE_ACK, TYPE_CONNECTION_CHECK_ACK, TYPE_GROUP_SOUND, TYPE_KEEP_ALIVE, TYPE_LOCATION_SOUND, TYPE_PING, TYPE_PLAYER_SOUND, client_envelope, decode_group, decode_joined_group, decode_secret, decode_states, decode_uuid, encode_client_packet, encode_client_state, encode_create_group, encode_request_secret, encode_set_group, open_server_envelope, read_state}
+import earshot.wire.{Reader, Writer}
+import std.net.{Address, Conn, Event, Net, Udp, resolve}
+import std.time.{Instant}
+import std.uuid.{Uuid}
+import std.zlib.{Format, decompress}
+
+const PROTOCOL: u32 = 779
+const MOST: usize = 1 << 23
+
+/// A sound packet as it arrived.
+pub struct Heard {
+    /// TYPE_PLAYER_SOUND, TYPE_GROUP_SOUND or TYPE_LOCATION_SOUND.
+    pub kind: u8
+    pub channel: Uuid
+    pub sender: Uuid
+    pub opus: List<u8>
+    pub seq: i64
+    pub distance: f32 = 0.0f32
+    pub whisper: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    /// Milliseconds since the program started, when it arrived.
+    pub at: i64 = 0
+}
+
+pub enum Stage {
+    Login
+    Setup
+    Play
+}
+
+pub struct Client {
+    pub name: String
+    pub conn: Conn
+    pub udp: Udp
+    pub server: Address
+    pub compat: i32 = 21
+    /// Whether it answers the server's voice keep-alives.
+    pub alive: bool = true
+    /// Whether it opens the voice connection by itself once it has a secret.
+    pub auto_voice: bool = true
+    pub got: List<u8> = []
+    pub stage: Stage = Stage.Login
+    pub packed: bool = false
+    pub closed: String = ""
+    pub id: Uuid
+    pub secret: SecretInfo? = none
+    pub cipher: Cipher? = none
+    pub secrets: i32 = 0
+    pub connected: bool = false
+    pub states: LinkedMap<Uuid, PlayerState> = LinkedMap<Uuid, PlayerState>()
+    pub groups: LinkedMap<Uuid, GroupInfo> = LinkedMap<Uuid, GroupInfo>()
+    /// The latest joined_group: the group, and whether the password was wrong.
+    pub joined: (Uuid?, bool)? = none
+    pub removed: List<Uuid> = []
+    pub chat: List<String> = []
+    /// Commands a chat message offers to run.
+    pub offers: List<String> = []
+    pub suggestions: List<u8> = []
+    pub heard: List<Heard> = []
+    pub keep_alives: i32 = 0
+    pub pings: i32 = 0
+    /// Datagrams of any sort received.
+    pub datagrams: i32 = 0
+}
+
+/// Walks an unnamed NBT value and gathers its strings: those a component shows (under "text",
+/// or alone in a list) in `shown`, and its commands in `commands`.
+fn walk(r: mut Reader, tag: u8, name: String, shown: mut List<String>, commands: mut List<String>) ! String {
+    if tag == 1 {
+        _ = try r.byte()
+    } else if tag == 2 {
+        _ = try r.short()
+    } else if tag == 3 or tag == 5 {
+        _ = try r.int()
+    } else if tag == 4 or tag == 6 {
+        _ = try r.long()
+    } else if tag == 8 {
+        let size = usize(try r.short())
+        let value = String.from_utf8(try r.raw(size)) ?? String()
+        if name == "command" {
+            commands.push(value)
+        } else if name == "text" or name.is_empty() {
+            shown.push(value)
+        }
+    } else if tag == 9 {
+        let kind = try r.byte()
+        for _ in 0i32..try r.int() {
+            try walk(mut r, kind, String(), mut shown, mut commands)
+        }
+    } else if tag == 10 {
+        loop {
+            let kind = try r.byte()
+            if kind == 0 {
+                return
+            }
+            let size = usize(try r.short())
+            let key = String.from_utf8(try r.raw(size)) ?? String()
+            // A hover's text isn't part of the line.
+            if key == "hover_event" {
+                var hidden = List<String>()
+                try walk(mut r, kind, key, mut hidden, mut commands)
+            } else {
+                try walk(mut r, kind, key, mut shown, mut commands)
+            }
+        }
+    } else if tag == 7 or tag == 11 or tag == 12 {
+        var width: usize = 8
+        if tag == 7 {
+            width = 1
+        } else if tag == 11 {
+            width = 4
+        }
+        let n = usize.wrap(try r.int())
+        _ = try r.raw(n * width)
+    } else {
+        fail "an NBT tag this doesn't read: {tag}"
+    }
+}
+
+/// A component's text and the commands it offers.
+pub fn component(data: List<u8>) -> (String, List<String>) ! String {
+    var r = Reader { data: data.copy() }
+    var shown = List<String>()
+    var commands = List<String>()
+    let tag = try r.byte()
+    try walk(mut r, tag, String(), mut shown, mut commands)
+    return (shown.join(""), commands)
+}
+
+impl Client {
+    pub fn send(self, net: Net, id: u32, body: List<u8>) {
+        var inner = Writer {}
+        if self.packed {
+            inner.varint(0)
+        }
+        inner.varint(id)
+        inner.raw(body)
+        var out = Writer {}
+        out.array(inner.out)
+        net.write(self.conn, out.out)
+    }
+
+    pub fn hello(self, net: Net, port: u16) {
+        var w = Writer {}
+        w.varint(PROTOCOL)
+        w.utf(String("127.0.0.1"))
+        w.short(port)
+        w.varint(2)
+        self.send(net, 0, w.out)
+        var me = Writer {}
+        me.utf(self.name.copy())
+        var nobody = List<u8>()
+        for _ in 0..16 {
+            nobody.push(0)
+        }
+        me.raw(nobody)
+        self.send(net, 0, me.out)
+    }
+
+    fn announce(self, net: Net) {
+        var channels: List<str> = [CH_SECRET, CH_STATE, CH_STATES, CH_REMOVE_STATE, CH_JOINED_GROUP, CH_ADD_GROUP, CH_REMOVE_GROUP]
+        if self.compat == COMPAT_2_5 {
+            channels = [CH_SECRET, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_JOINED_GROUP, CH_ADD_GROUP, CH_REMOVE_GROUP]
+        }
+        var w = Writer {}
+        w.utf(String("minecraft:register"))
+        var first = true
+        for c in channels {
+            if not first {
+                w.byte(0)
+            }
+            first = false
+            w.raw(c.to_bytes())
+        }
+        self.send(net, 2, w.out)
+    }
+
+    // --- what it sends in play ---------------------------------------------------------------------
+
+    pub fn payload(self, net: Net, channel: str, data: List<u8>) {
+        var w = Writer {}
+        w.utf(String(channel))
+        w.raw(data)
+        self.send(net, 22, w.out)
+    }
+
+    pub fn request_secret(self, net: Net) {
+        self.payload(net, CH_REQUEST_SECRET, encode_request_secret(self.compat))
+    }
+
+    pub fn client_state(self, net: Net, muted: bool, disabled: bool) {
+        if self.compat == COMPAT_2_5 {
+            var w = Writer {}
+            w.flag(disabled)
+            self.payload(net, CH_UPDATE_STATE, w.out)
+        } else {
+            self.payload(net, CH_CLIENT_STATE, encode_client_state(muted, disabled))
+        }
+    }
+
+    pub fn create_group(self, net: Net, name: String, password: String?, kind: u16) {
+        self.payload(net, CH_CREATE_GROUP, encode_create_group(CreateGroup { name: name.copy(), password: password.copy(), kind: kind }))
+    }
+
+    pub fn set_group(self, net: Net, group: Uuid, password: String?) {
+        self.payload(net, CH_SET_GROUP, encode_set_group(JoinGroup { group: group, password: password.copy() }))
+    }
+
+    pub fn leave_group(self, net: Net) {
+        self.payload(net, CH_LEAVE_GROUP, [])
+    }
+
+    pub fn command(self, net: Net, line: String) {
+        var w = Writer {}
+        w.utf(line)
+        self.send(net, 7, w.out)
+    }
+
+    pub fn suggest(self, net: Net, line: String) {
+        var w = Writer {}
+        w.varint(1)
+        w.utf(line)
+        self.send(net, 15, w.out)
+    }
+
+    // --- voice -------------------------------------------------------------------------------------
+
+    fn connection_id(self) -> Uuid {
+        if self.compat < COMPAT_VERSION {
+            return self.id
+        }
+        let s = self.secret else return Uuid.nil()
+        return s.connection
+    }
+
+    /// Sends a voice packet, sealed.
+    pub fn voice(self, packet: ClientPacket) {
+        let cipher = self.cipher else return
+        var body = encode_client_packet(packet)
+        // Clients before 2.6 put their secret in the authentication, and no nonce in the check.
+        if self.compat < COMPAT_VERSION and body[0] == 0x5 {
+            let s = self.secret else return
+            var w = Writer {}
+            w.byte(0x5)
+            w.uuid(self.id)
+            w.raw(s.secret)
+            body = w.out
+        }
+        self.raw(client_envelope(self.connection_id(), cipher.seal(body)))
+    }
+
+    pub fn raw(self, datagram: List<u8>) {
+        if let err(_) = self.udp.send_to(datagram, self.server) {}
+    }
+
+    pub fn speak(self, opus: List<u8>, seq: i64, whisper: bool) {
+        self.voice(ClientPacket.Mic(opus.copy(), seq, whisper))
+    }
+
+    fn voice_packet(mut self, body: List<u8>, now: i64) ! String {
+        var r = Reader { data: body.copy() }
+        let kind = try r.byte()
+        if kind == TYPE_AUTHENTICATE_ACK {
+            let size = r.left()
+            let nonce = try r.raw(size)
+            if self.compat < COMPAT_VERSION {
+                if nonce.len() != 0 {
+                    fail "an older client got a nonce"
+                }
+            } else if nonce.len() != 16 {
+                fail "a nonce of {nonce.len()} bytes"
+            }
+            self.voice(ClientPacket.ConnectionCheck(nonce))
+        } else if kind == TYPE_CONNECTION_CHECK_ACK {
+            self.connected = true
+        } else if kind == TYPE_KEEP_ALIVE {
+            self.keep_alives += 1
+            if self.alive {
+                self.voice(ClientPacket.KeepAlive)
+            }
+        } else if kind == TYPE_PING {
+            let id = try r.uuid()
+            let ts = try r.long()
+            self.pings += 1
+            if self.alive {
+                self.voice(ClientPacket.Ping(id, ts))
+            }
+        } else if kind == TYPE_PLAYER_SOUND or kind == TYPE_GROUP_SOUND or kind == TYPE_LOCATION_SOUND {
+            var h = Heard { kind: kind, channel: try r.uuid(), sender: try r.uuid(), opus: [], seq: 0, at: now }
+            if kind == TYPE_LOCATION_SOUND {
+                h.x = try r.double()
+                h.y = try r.double()
+                h.z = try r.double()
+            }
+            h.opus = try r.array(1275)
+            h.seq = try r.long()
+            if kind != TYPE_GROUP_SOUND {
+                h.distance = try r.float()
+            }
+            h.whisper = (try r.byte()) & 1 != 0
+            if r.left() != 0 {
+                fail "bytes left after a sound packet"
+            }
+            self.heard.push(h)
+        } else {
+            fail "an unexpected voice packet {kind}"
+        }
+    }
+
+    pub fn datagram(mut self, data: List<u8>, now: i64) ! String {
+        self.datagrams += 1
+        let sealed = try open_server_envelope(data)
+        var opened: List<u8>? = none
+        if let cipher = self.cipher {
+            opened = cipher.open(sealed)
+        }
+        // A late datagram of an older secret doesn't open with the new one.
+        let body = opened else return
+        try self.voice_packet(body, now)
+    }
+
+    fn channel(mut self, net: Net, name: String, data: List<u8>) ! String {
+        if name == CH_SECRET {
+            let s = try decode_secret(data, self.compat)
+            self.cipher = some(try Cipher.new(s.secret.copy(), self.compat == COMPAT_2_5))
+            self.secret = some(s.copy())
+            self.secrets += 1
+            self.connected = false
+            if self.auto_voice {
+                self.voice(ClientPacket.Authenticate)
+            }
+        } else if name == CH_STATE {
+            if self.compat >= COMPAT_VERSION {
+                var r = Reader { data: data.copy() }
+                let state = try earshot_state(mut r)
+                self.states.insert(state.id, state)
+            } else {
+                var r = Reader { data: data.copy() }
+                let state = try legacy_state(mut r)
+                self.states.insert(state.id, state)
+            }
+        } else if name == CH_PLAYER_STATE {
+            var r = Reader { data: data.copy() }
+            let state = try legacy_state(mut r)
+            self.states.insert(state.id, state)
+        } else if name == CH_STATES or name == CH_PLAYER_STATES {
+            if self.compat >= COMPAT_VERSION {
+                for state in try decode_states(data) {
+                    self.states.insert(state.id, state.copy())
+                }
+            } else {
+                var r = Reader { data: data.copy() }
+                for _ in 0i32..try r.int() {
+                    let state = try legacy_state(mut r)
+                    self.states.insert(state.id, state)
+                }
+            }
+        } else if name == CH_REMOVE_STATE {
+            let id = try decode_uuid(data)
+            _ = self.states.remove(id)
+            self.removed.push(id)
+        } else if name == CH_ADD_GROUP {
+            let g = try decode_group(data)
+            self.groups.insert(g.id, g)
+        } else if name == CH_REMOVE_GROUP {
+            _ = self.groups.remove(try decode_uuid(data))
+        } else if name == CH_JOINED_GROUP {
+            self.joined = some(try decode_joined_group(data))
+        }
+        _ = net
+    }
+
+    // --- Minecraft ---------------------------------------------------------------------------------
+
+    /// The next whole packet, unpacked.
+    fn next(mut self) -> List<u8>? ! String {
+        var r = Reader { data: self.got.copy() }
+        let size = match r.varint() {
+            ok(n) => usize(n),
+            err(_) => return none,
+        }
+        if r.left() < size {
+            return none
+        }
+        var body = try r.raw(size)
+        self.got = self.got[r.at..].copy()
+        if self.packed {
+            var b = Reader { data: body.copy() }
+            let whole = try b.varint()
+            body = body[b.at..].copy()
+            if whole > 0 {
+                match decompress(body, Format.Zlib, MOST) {
+                    ok(all) => body = all,
+                    err(e) => fail "a packet that doesn't unpack: {e}, {body.len()} of {whole}: {body[0..body.len().min(12)].copy()}",
+                }
+            }
+        }
+        return some(body)
+    }
+
+    fn login(mut self, net: Net, id: u32, rest: List<u8>) ! String {
+        if id == 0 {
+            fail "turned away"
+        } else if id == 2 {
+            var r = Reader { data: rest.copy() }
+            self.id = try r.uuid()
+            self.send(net, 3, [])
+            // The last byte of the login's end says whether what follows is compressed.
+            self.packed = rest[rest.len() - 1] & 2 != 0
+            self.stage = Stage.Setup
+            var w = Writer {}
+            w.utf(String("en_us"))
+            let options: List<u8> = [8, 0, 1, 127, 1, 0, 1, 0]
+            w.raw(options)
+            self.send(net, 0, w.out)
+        } else if id == 1 {
+            fail "the server wants encryption"
+        }
+    }
+
+    fn setup(mut self, net: Net, id: u32, rest: List<u8>) ! String {
+        if id == 2 {
+            let (why, _) = try component(rest)
+            fail "disconnected during configuration: {why}"
+        } else if id == 3 {
+            self.announce(net)
+            self.send(net, 3, [])
+            self.stage = Stage.Play
+        } else if id == 4 {
+            self.send(net, 4, rest)
+        } else if id == 5 {
+            self.send(net, 5, rest)
+        } else if id == 15 {
+            self.send(net, 7, rest)
+        }
+    }
+
+    fn played(mut self, net: Net, id: u32, rest: List<u8>) ! String {
+        if id == 25 {
+            var r = Reader { data: rest.copy() }
+            let name = try r.utf(256)
+            let size = r.left()
+            let data = try r.raw(size)
+            try self.channel(net, name, data)
+        } else if id == 46 {
+            self.send(net, 28, rest)
+        } else if id == 63 {
+            self.send(net, 45, rest)
+        } else if id == 12 {
+            var w = Writer {}
+            w.float(25.0f32)
+            self.send(net, 11, w.out)
+        } else if id == 74 {
+            var r = Reader { data: rest.copy() }
+            let which = try r.varint()
+            var w = Writer {}
+            w.varint(which)
+            // Where it is, then which way it faces.
+            let at = r.at
+            w.raw(rest[at..at + 24].copy())
+            w.raw(rest[at + 48..at + 56].copy())
+            self.send(net, 0, w.out)
+            self.send(net, 44, [])
+        } else if id == 33 {
+            let (why, _) = try component(rest)
+            self.closed = "disconnected: {why}"
+        } else if id == 125 {
+            let (line, offers) = try component(rest)
+            self.chat.push(line)
+            for offer in offers {
+                self.offers.push(offer.copy())
+            }
+        } else if id == 16 {
+            self.suggestions = rest.copy()
+        }
+    }
+
+    pub fn received(mut self, net: Net) ! String {
+        _ = net.read(self.conn, mut self.got)
+        while let body = try self.next() {
+            var r = Reader { data: body.copy() }
+            let id = try r.varint()
+            let rest = body[r.at..].copy()
+            match self.stage {
+                Stage.Login => try self.login(net, id, rest),
+                Stage.Setup => try self.setup(net, id, rest),
+                Stage.Play => try self.played(net, id, rest),
+            }
+        }
+    }
+}
+
+fn earshot_state(r: mut Reader) -> PlayerState ! String {
+    return try read_state(mut r)
+}
+
+fn legacy_state(r: mut Reader) -> PlayerState ! String {
+    let disabled = try r.flag()
+    let disconnected = try r.flag()
+    let id = try r.uuid()
+    let name = try r.utf(256)
+    var group: Uuid? = none
+    if try r.flag() {
+        group = some(try r.uuid())
+    }
+    return PlayerState { id: id, name: name, disabled: disabled, disconnected: disconnected, group: group }
+}
+
+/// The clients of a test, and the network they share.
+pub struct World {
+    pub net: Net
+    pub clients: List<Client> = []
+    pub port: u16
+    pub voice_port: u16
+    origin: Instant
+}
+
+impl World {
+    pub fn new(port: u16, voice_port: u16) -> World ! String {
+        let ok(net) = Net.new() else fail "no network"
+        return World { net: net, port: port, voice_port: voice_port, origin: unsafe { Instant.now() } }
+    }
+
+    pub fn now(self) -> i64 {
+        return i64.wrap(unsafe { Instant.now() }.nanos_since(self.origin) / 1000000)
+    }
+
+    /// Connects a new player and gives its number.
+    pub fn join(mut self, name: String, compat: i32 = 21) -> usize ! String {
+        let ok(conn) = self.net.connect(String("127.0.0.1"), self.port) else fail "can't connect to the server"
+        let ok(udp) = self.net.bind_udp(String("127.0.0.1"), 0) else fail "can't bind a UDP socket"
+        let ok(ips) = resolve(String("127.0.0.1")) else fail "no address"
+        let server = Address { ip: ips[0], port: self.voice_port }
+        let client = Client { name: name.copy(), conn: conn, udp: udp, server: server, compat: compat, id: Uuid.nil() }
+        client.hello(self.net, self.port)
+        self.clients.push(client)
+        return self.clients.len() - 1
+    }
+
+    pub fn leave(mut self, i: usize) {
+        self.net.close(self.clients[i].conn)
+        self.clients[i].udp.close()
+        self.clients[i].closed = String("left")
+    }
+
+    pub fn in_play(self, i: usize) -> bool {
+        match self.clients[i].stage {
+            Stage.Play => return true,
+            _ => return false,
+        }
+    }
+
+    /// Handles what arrives for up to `ms` milliseconds.
+    pub fn pump(mut self, ms: i64) ! String {
+        var events: List<Event> = []
+        self.net.poll(ms, mut events)
+        let now = self.now()
+        for e in events {
+            match e {
+                Event.Received(conn) => {
+                    for i in 0usize..self.clients.len() {
+                        if self.clients[i].conn == conn and self.clients[i].closed != "left" {
+                            try self.clients[i].received(self.net)
+                        }
+                    }
+                },
+                Event.Datagram(udp) => {
+                    for i in 0usize..self.clients.len() {
+                        if self.clients[i].udp.id() == udp.id() {
+                            while let d = self.clients[i].udp.receive_from() {
+                                try self.clients[i].datagram(d.bytes, now)
+                            }
+                        }
+                    }
+                },
+                Event.Closed(conn) => {
+                    for i in 0usize..self.clients.len() {
+                        if self.clients[i].conn == conn and self.clients[i].closed.is_empty() {
+                            self.clients[i].closed = String("the server hung up")
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    /// Handles what arrives for `ms` milliseconds.
+    pub fn run(mut self, ms: i64) ! String {
+        let end = self.now() + ms
+        while self.now() < end {
+            let wait = (end - self.now()).max(1).min(20)
+            try self.pump(wait)
+        }
+    }
+}

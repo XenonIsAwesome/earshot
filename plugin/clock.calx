@@ -1,0 +1,19 @@
+module clock
+
+// A clock that only goes forward, in milliseconds. Its own module, as reading it is `unsafe`.
+
+import std.time.{Instant}
+
+pub struct Clock {
+    origin: Instant
+}
+
+impl Clock {
+    pub fn new() -> Clock {
+        return Clock { origin: unsafe { Instant.now() } }
+    }
+
+    pub fn millis(self) -> i64 {
+        return i64.wrap(unsafe { Instant.now() }.nanos_since(self.origin) / 1000000)
+    }
+}

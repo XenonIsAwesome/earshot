@@ -1,0 +1,118 @@
+module routing
+
+// Who hears a speaker, and as which kind of sound packet. Follows Simple Voice Chat's server.
+
+import proto.{GROUP_ISOLATED, GROUP_OPEN}
+import std.uuid.{Uuid}
+
+pub struct Spot {
+    pub world: u64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub eye_y: f64 = 0.0
+}
+
+/// A player as routing sees one.
+pub struct Voice {
+    pub id: Uuid
+    pub at: Spot = Spot {}
+    pub group: Uuid? = none
+    /// The type of that group.
+    pub group_kind: u16 = 0
+    /// Has a voice connection and hasn't turned voice off or been kept from listening.
+    pub hears: bool = false
+    /// Kept from speaking, or from listening, by a permission.
+    pub silenced: bool = false
+    pub spectator: bool = false
+    /// The player whose eyes a spectator looks through.
+    pub camera: Uuid? = none
+}
+
+pub struct Ranges {
+    pub voice: f64
+    pub whisper: f64
+    /// Below 0, sound goes as far as it can be heard.
+    pub broadcast: f64
+    pub spectator_interaction: bool
+    pub spectator_possession: bool
+}
+
+pub enum Heard {
+    /// A group member hears it wherever they are.
+    Group(Uuid)
+    /// From the speaker's entity.
+    Player(Uuid, f32, bool)
+    /// From a place: x, y, z and the distance.
+    Location(Uuid, f64, f64, f64, f32)
+}
+
+/// How far a packet of `distance` is sent.
+pub fn broadcast_range(r: Ranges, distance: f64) -> f64 {
+    let range = if r.broadcast < 0.0 { r.voice + 1.0 } else { r.broadcast }
+    return range.max(distance)
+}
+
+fn near(a: Spot, b: Spot, range: f64) -> bool {
+    if a.world != b.world {
+        return false
+    }
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    return dx * dx + dy * dy + dz * dz <= range * range
+}
+
+/// Everyone who gets `speaker`'s audio. `all` holds every online player.
+pub fn route(speaker: Voice, all: List<Voice>, whisper: bool, r: Ranges) -> List<Heard> {
+    var out = List<Heard>()
+    if speaker.silenced {
+        return out
+    }
+    if let group = speaker.group {
+        for v in all {
+            if v.id != speaker.id and v.hears and v.group == some(group) {
+                out.push(Heard.Group(v.id))
+            }
+        }
+        if speaker.group_kind != GROUP_OPEN {
+            return out
+        }
+    }
+    let distance = if whisper { r.whisper } else { r.voice }
+    let far = f32.nearest(distance)
+    var from_place = false
+    if speaker.spectator {
+        if r.spectator_possession {
+            if let watched = speaker.camera {
+                if watched != speaker.id {
+                    for v in all {
+                        if v.id == watched and v.hears {
+                            out.push(Heard.Group(v.id))
+                        }
+                    }
+                    return out
+                }
+            }
+        }
+        from_place = r.spectator_interaction
+    }
+    let range = broadcast_range(r, distance)
+    for v in all {
+        if v.id == speaker.id or not v.hears or not near(speaker.at, v.at, range) {
+            continue
+        }
+        if speaker.group != none and v.group == speaker.group {
+            continue
+        }
+        if v.group != none and v.group_kind == GROUP_ISOLATED {
+            continue
+        }
+        if from_place {
+            out.push(Heard.Location(v.id, speaker.at.x, speaker.at.eye_y, speaker.at.z, far))
+        } else {
+            out.push(Heard.Player(v.id, far, whisper))
+        }
+    }
+    return out
+}
