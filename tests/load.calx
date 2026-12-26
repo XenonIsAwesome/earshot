@@ -1,0 +1,191 @@
+// The load test: 50 players with voice connections, first 10 of them talking and then all 50,
+// every one of them in range of every other. It counts every packet that should arrive, times each
+// one, and asks the server how long its ticks take.
+//
+//   calx run --release tests/load.calx [-- seconds]
+//
+// after tools/setup.calx. It builds the plugin first.
+
+import client.{World}
+import server.{PORT, Server, VOICE_PORT, build}
+import earshot.wire.{Writer}
+import std.env.{args}
+import std.fs.{absolute}
+
+const PLAYERS: usize = 50
+/// Simple Voice Chat sends a frame of audio every 20 ms.
+const FRAME: i64 = 20000
+/// A frame of Opus at Simple Voice Chat's default bitrate is around this long.
+const BYTES: usize = 100
+/// What the spec allows the server to add, at the 99th percentile.
+const LIMIT_MS: i64 = 60
+
+struct Tally {
+    expected: usize
+    received: usize
+    p50: i64
+    p99: i64
+    most: i64
+    tick: String
+}
+
+/// `speakers` players talk for `seconds`, and everyone's ears are checked.
+fn talk(w: mut World, s: Server, speakers: usize, seconds: i64) -> Tally ! String {
+    for i in 0usize..PLAYERS {
+        w.clients[i].delays.clear()
+    }
+    let frames = seconds * 1000000 / FRAME
+    let start = w.micros()
+    var sent = 0i64
+    let asked = start + seconds * 1000000 * 2 / 3
+    var queried = false
+    while sent < frames {
+        // Speakers don't start their frames at the same instant.
+        let due = start + sent * FRAME
+        while w.micros() < due {
+            try w.pump(1)
+        }
+        for i in 0usize..speakers {
+            var opus = Writer {}
+            opus.long(w.micros())
+            while opus.out.len() < BYTES {
+                opus.byte(1)
+            }
+            w.clients[i].speak(opus.out, sent, false)
+            try w.pump(0)
+        }
+        sent += 1
+        if not queried and w.micros() > asked {
+            try s.console(String("tick query"))
+            queried = true
+        }
+    }
+    try w.run(2000)
+    var delays = List<i64>()
+    for i in 0usize..PLAYERS {
+        delays.extend(w.clients[i].delays.copy())
+    }
+    delays.sort()
+    let n = delays.len()
+    let expected = usize.wrap(frames) * speakers * (PLAYERS - 1)
+    var tick = String("unknown")
+    for line in s.log().split("\n") {
+        if line.contains("Average time per tick") or line.contains("Percentiles:") {
+            if line.contains("Average") {
+                tick = String()
+            }
+            let at = line.find("]: ") else continue
+            tick.push_str(line[at + 3..])
+            tick.push_str(" ")
+        }
+    }
+    if n == 0 {
+        fail "nothing arrived at all"
+    }
+    return Tally { expected: expected, received: n, p50: delays[n / 2] / 1000, p99: delays[n * 99 / 100] / 1000, most: delays[n - 1] / 1000, tick: tick }
+}
+
+/// Whether the server's ticks fit in the 50 ms that 20 a second allow, 99 times in 100.
+fn keeps_up(tick: String) -> bool {
+    let at = tick.find("P99: ") else return false
+    let rest = tick[at + 5..].copy()
+    let end = rest.find("ms") else return false
+    let ms = f64.parse(rest[..end].copy()) else return false
+    return ms < 50.0
+}
+
+fn report(name: String, r: Tally) {
+    let lost = if r.expected > r.received { r.expected - r.received } else { 0 }
+    let permille = lost * 100000 / r.expected
+    println("{name}: {r.received} of {r.expected} packets arrived ({permille / 1000}.{permille % 1000:03}% lost)")
+    println("  delay: median {r.p50} ms, 99th percentile {r.p99} ms, worst {r.most} ms")
+    println("  server: {r.tick}")
+}
+
+fn main() ! Error {
+    let given = args()
+    let seconds = if given.len() > 0 { i64.parse(given[0]) ?? 30 } else { 30 }
+    let root = try absolute(".")
+    try build(root.copy())
+    var s = try Server.start(root.copy(), "{root}/run/load", "{root}/run/earshot.calcite")
+    var w = try World.new(PORT, VOICE_PORT)
+    var held = false
+    var trouble = String()
+    match run(mut w, s, seconds) {
+        ok(met) => held = met,
+        err(e) => trouble = e,
+    }
+    try s.stop()
+    if not trouble.is_empty() {
+        fail trouble
+    }
+    let text = s.log()
+    if text.contains("was disabled") or text.contains("panic") {
+        fail "the plugin was disabled, or something panicked"
+    }
+    if not held {
+        fail "the server didn't meet the target with 10 speakers"
+    }
+}
+
+fn run(w: mut World, s: Server, seconds: i64) -> bool ! String {
+    println("joining {PLAYERS} players")
+    for i in 0usize..PLAYERS {
+        _ = try w.join("P{i}")
+        try w.run(100)
+    }
+    var end = w.now() + 60000
+    loop {
+        var all = true
+        for i in 0usize..PLAYERS {
+            if not w.in_play(i) {
+                all = false
+            }
+        }
+        if all {
+            break
+        }
+        if w.now() > end {
+            fail "not everyone got in"
+        }
+        try w.pump(10)
+    }
+    try w.run(2000)
+    for i in 0usize..PLAYERS {
+        try s.console("tp P{i} {i % 10}.5 -60 {i / 10}.5")
+    }
+    for i in 0usize..PLAYERS {
+        w.clients[i].measure = true
+        w.clients[i].request_secret(w.net)
+        try w.run(20)
+    }
+    end = w.now() + 30000
+    loop {
+        var connected = 0
+        for i in 0usize..PLAYERS {
+            if w.clients[i].connected {
+                connected += 1
+            }
+        }
+        if connected == i32.wrap(PLAYERS) {
+            break
+        }
+        if w.now() > end {
+            fail "only {connected} voice connections"
+        }
+        try w.pump(10)
+    }
+    println("{PLAYERS} voice connections; 10 talking for {seconds} s")
+    try w.run(3000)
+    let ten = try talk(mut w, s, 10, seconds)
+    report("10 speakers", ten)
+    println("all {PLAYERS} talking for {seconds} s")
+    let all = try talk(mut w, s, PLAYERS, seconds)
+    report("{PLAYERS} speakers", all)
+    for i in 0usize..PLAYERS {
+        if not w.clients[i].closed.is_empty() {
+            fail "P{i} was dropped: {w.clients[i].closed}"
+        }
+    }
+    return ten.received == ten.expected and ten.p99 <= LIMIT_MS and keeps_up(ten.tick.copy())
+}

@@ -1,0 +1,1155 @@
+module core
+
+// The voice server without the game: it's told what happens (players, payloads, datagrams, time,
+// commands) and says what to do about it, as a list of actions. Times are in milliseconds.
+
+import config.{Config}
+import crypto.{Cipher, KEY_LEN, nonce, random, random_uuid, same}
+import groups.{Group, kind_of, valid_name, valid_password}
+import messages.{GROUPS_OFF, LEFT_GROUP, MAY_NOT_LISTEN, MAY_NOT_SPEAK, NOT_IN_GROUP, NO_PERMISSION, NO_SUCH_GROUP, PLAYERS_ONLY, Span, UNAVAILABLE, WRONG_PASSWORD, argument, error, plain}
+import proto.{CH_ADD_GROUP, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_JOINED_GROUP, CH_LEAVE_GROUP, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_REMOVE_GROUP, CH_REMOVE_STATE, CH_REQUEST_SECRET, CH_SECRET, CH_SET_GROUP, CH_STATE, CH_STATES, CH_UPDATE_STATE, COMPAT_2_5, COMPAT_2_6, COMPAT_VERSION, ClientPacket, MAX_OPUS, PlayerState, SecretInfo, Sound, decode_client_packet, decode_client_state, decode_create_group, decode_request_secret, decode_set_group, decode_update_state, encode_authenticate_ack, encode_connection_check_ack, encode_group, encode_group_sound, encode_joined_group, encode_keep_alive, encode_location_sound, encode_ping, encode_player_sound, encode_secret, encode_state, encode_states, encode_uuid, open_client_envelope, ping_id, server_envelope}
+import ratelimit.{RateLimiter}
+import routing.{Heard, Ranges, Spot, Voice, route}
+import std.uuid.{Uuid}
+
+/// How many UDP packets a second a connection may send on average.
+pub const UDP_RATE: i64 = 100
+const PERMISSION_PERIOD: i64 = 500
+const PING_COUNT: usize = 100
+/// Pings go out a tick apart; a little under 50 ms, so that jitter doesn't skip one.
+const PING_SPACING: i64 = 45
+const PING_LINGER: i64 = 1000
+const PING_LIMIT: i64 = 6000
+const LOG_COOLDOWN: i64 = 10000
+const NOTICE_COOLDOWN: i64 = 30000
+/// How long an answer to a request for a secret waits for the client to announce its channels,
+/// before it goes out anyway, for a client that announced them where the plugin didn't see it.
+const ANNOUNCE_WAIT: i64 = 1000
+/// The most bytes of a server list ping: an id and a time.
+const PING_BYTES: usize = 24
+
+pub enum Action {
+    /// A plugin channel payload for a player.
+    Payload(Uuid, String, List<u8>)
+    /// A voice datagram for an endpoint's routing label.
+    Datagram(u64, List<u8>)
+    /// A message in a player's chat, or above their hotbar.
+    Chat(Uuid, List<Span>, bool)
+    /// What a command says to whoever ran it (no id for the console), and whether it failed.
+    Report(Uuid?, List<Span>, bool)
+    Kick(Uuid, String)
+    Warn(String)
+    Info(String)
+    /// The player's saved record is out of date.
+    Persist(Uuid)
+    PersistGroups
+}
+
+pub struct Perms {
+    pub speak: bool = true
+    pub listen: bool = true
+    pub groups: bool = true
+}
+
+/// What's saved of a player, so voice comes back after a reload.
+pub struct Record {
+    pub compat: i32
+    pub muted: bool
+    pub disabled: bool
+    pub group: Uuid?
+    /// Whose eyes they look through, which the server doesn't say again.
+    pub camera: Uuid? = none
+}
+
+struct Secret {
+    bytes: List<u8>
+    connection: Uuid
+    cipher: Cipher
+}
+
+struct Link {
+    peer: u64
+    last_response: i64
+}
+
+struct Session {
+    state: PlayerState
+    perms: Perms = Perms {}
+    /// The compatibility version of the client's mod, once it has asked for a secret and it fits.
+    compat: i32? = none
+    secret: Secret? = none
+    link: Link? = none
+    /// Whether the client has said which channels it takes: until then, what's sent to it in play
+    /// doesn't arrive.
+    announced: bool = false
+    /// When to answer a request for a secret whose channels haven't been announced by then.
+    answer_at: i64? = none
+    at: Spot = Spot {}
+    spectator: bool = false
+    camera: Uuid? = none
+    tcp: RateLimiter
+    udp: RateLimiter
+    joined: i64
+    /// When force_voice_chat's time is up, until it's been checked.
+    deadline: i64? = none
+    kicked: bool = false
+    next_log: i64 = 0
+    /// When an older client may next be told what a permission keeps it from.
+    next_notice: i64 = 0
+}
+
+struct PingTest {
+    source: Uuid?
+    peer: u64
+    started: i64
+    last_sent: i64 = 0
+    sent: usize = 0
+    received: usize = 0
+    total: i64 = 0
+    pending: LinkedMap<Uuid, i64> = LinkedMap<Uuid, i64>()
+}
+
+pub struct Caller {
+    /// None for the console.
+    pub id: Uuid?
+    pub name: String
+    pub admin: bool
+}
+
+pub struct Core {
+    pub config: Config
+    pub out: List<Action> = []
+    /// The UDP port clients are told, once the socket is bound.
+    pub port: i32 = 0
+    /// Whether the voice socket is open.
+    pub available: bool = false
+    server_key: List<u8>
+    sessions: LinkedMap<Uuid, Session> = LinkedMap<Uuid, Session>()
+    /// Connection id to player.
+    connections: LinkedMap<Uuid, Uuid> = LinkedMap<Uuid, Uuid>()
+    /// Endpoint label to player.
+    peers: LinkedMap<u64, Uuid> = LinkedMap<u64, Uuid>()
+    groups: LinkedMap<Uuid, Group> = LinkedMap<Uuid, Group>()
+    tests: LinkedMap<Uuid, PingTest> = LinkedMap<Uuid, PingTest>()
+    last_keep_alive: i64 = 0
+    last_permissions: i64 = 0
+}
+
+impl Core {
+    pub fn new(config: own Config) -> Core {
+        return Core { config: config, server_key: random(32) }
+    }
+
+    pub fn take(mut self) -> List<Action> {
+        let out = self.out.copy()
+        self.out.clear()
+        return out
+    }
+
+    // --- players ---------------------------------------------------------------------------------
+
+    pub fn is_online(self, id: Uuid) -> bool {
+        return self.sessions.contains(id)
+    }
+
+    pub fn players(self) -> List<Uuid> {
+        var all = List<Uuid>()
+        for (id, _) in self.sessions {
+            all.push(id)
+        }
+        return all
+    }
+
+    pub fn join(mut self, id: Uuid, name: own String, perms: Perms, now: i64) {
+        if self.sessions.contains(id) {
+            return
+        }
+        let state = PlayerState { id: id, name: name, force_muted: not perms.speak, force_disabled: not perms.listen }
+        var session = Session { state: state, perms: perms, tcp: RateLimiter.new(self.config.tcp_rate_limit), udp: RateLimiter.new(UDP_RATE), joined: now }
+        if self.config.force_voice_chat {
+            session.deadline = some(now + self.config.login_timeout)
+        }
+        self.sessions.insert(id, session)
+        self.broadcast_state(id)
+    }
+
+    pub fn leave(mut self, id: Uuid) {
+        if not self.sessions.contains(id) {
+            return
+        }
+        self.drop_voice(id)
+        self.sessions[id].state.group = none
+        self.sessions[id].state.disconnected = true
+        // Clients before 2.6 have no removal: they're told the player is disconnected.
+        for other in self.compatible() {
+            if other == id {
+                continue
+            }
+            let version = self.version(other)
+            if version == COMPAT_2_5 {
+                let gone = PlayerState { id: id, name: self.sessions[id].state.name.copy() }
+                self.out.push(Action.Payload(other, String(CH_PLAYER_STATE), encode_state(gone, version)))
+            } else {
+                self.out.push(Action.Payload(other, String(CH_REMOVE_STATE), encode_uuid(id)))
+            }
+        }
+        _ = self.sessions.remove(id)
+        _ = self.tests.remove(id)
+        self.cleanup_groups()
+    }
+
+    /// Where a player is, as of the last tick.
+    pub fn place(mut self, id: Uuid, at: Spot, spectator: bool) {
+        if let s = mut self.sessions.find(id) {
+            s.at = at
+            s.spectator = spectator
+        }
+        if not spectator {
+            self.watch(id, none)
+        }
+    }
+
+    /// Whose eyes a player looks through.
+    pub fn watch(mut self, id: Uuid, camera: Uuid?) {
+        if not self.sessions.contains(id) or self.sessions[id].camera == camera {
+            return
+        }
+        self.sessions[id].camera = camera
+        self.out.push(Action.Persist(id))
+    }
+
+    pub fn permissions(mut self, id: Uuid, perms: Perms) {
+        if not self.sessions.contains(id) {
+            return
+        }
+        self.sessions[id].perms = perms
+        let muted = not perms.speak
+        let deaf = not perms.listen
+        if self.sessions[id].state.force_muted != muted or self.sessions[id].state.force_disabled != deaf {
+            self.sessions[id].state.force_muted = muted
+            self.sessions[id].state.force_disabled = deaf
+            self.broadcast_state(id)
+        }
+    }
+
+    pub fn wants_permissions(mut self, now: i64) -> bool {
+        if now - self.last_permissions < PERMISSION_PERIOD {
+            return false
+        }
+        self.last_permissions = now
+        return true
+    }
+
+    fn drop_voice(mut self, id: Uuid) {
+        if let s = mut self.sessions.find(id) {
+            if let secret = s.secret {
+                _ = self.connections.remove(secret.connection)
+            }
+            if let link = s.link {
+                _ = self.peers.remove(link.peer)
+            }
+            s.secret = none
+            s.link = none
+        }
+    }
+
+    fn version(self, id: Uuid) -> i32 {
+        let s = self.sessions.find(id) else return COMPAT_VERSION
+        return s.compat ?? COMPAT_VERSION
+    }
+
+    fn compatible(self) -> List<Uuid> {
+        var all = List<Uuid>()
+        for (id, s) in self.sessions {
+            if s.compat != none {
+                all.push(id)
+            }
+        }
+        return all
+    }
+
+    fn broadcast_state(mut self, id: Uuid) {
+        let state = self.sessions[id].state.copy()
+        for other in self.compatible() {
+            let version = self.version(other)
+            let channel = if version == COMPAT_2_5 { CH_PLAYER_STATE } else { CH_STATE }
+            self.out.push(Action.Payload(other, String(channel), encode_state(state.copy(), version)))
+        }
+    }
+
+    fn broadcast(mut self, channel: str, data: List<u8>) {
+        for other in self.compatible() {
+            self.out.push(Action.Payload(other, String(channel), data.copy()))
+        }
+    }
+
+    fn warn_about(mut self, id: Uuid, text: String, now: i64) {
+        if let s = mut self.sessions.find(id) {
+            if now < s.next_log {
+                return
+            }
+            s.next_log = now + LOG_COOLDOWN
+            let name = s.state.name.copy()
+            self.out.push(Action.Warn("{name}: {text}"))
+        }
+    }
+
+    // --- payloads --------------------------------------------------------------------------------
+
+    /// A payload a client sent on one of the voice channels.
+    pub fn payload(mut self, id: Uuid, channel: String, data: List<u8>, now: i64) {
+        if not self.sessions.contains(id) or self.sessions[id].kicked {
+            return
+        }
+        if self.sessions[id].tcp.over(now) {
+            self.sessions[id].kicked = true
+            self.out.push(Action.Kick(id, self.config.rate_limit_message.copy()))
+            return
+        }
+        if channel == CH_REQUEST_SECRET {
+            match decode_request_secret(data) {
+                ok(version) => self.request_secret(id, version, now),
+                err(e) => self.warn_about(id, "bad request_secret: {e}", now),
+            }
+            return
+        }
+        // Everything else is only for clients that have been let in.
+        if self.sessions[id].compat == none {
+            return
+        }
+        if channel == CH_CLIENT_STATE {
+            match decode_client_state(data) {
+                ok(v) => {
+                    let (muted, disabled) = v
+                    self.client_state(id, muted, disabled)
+                },
+                err(e) => self.warn_about(id, "bad client_state: {e}", now),
+            }
+        } else if channel == CH_UPDATE_STATE and self.config.backwards_compatibility {
+            match decode_update_state(data) {
+                ok(disabled) => self.client_state(id, false, disabled),
+                err(e) => self.warn_about(id, "bad update_state: {e}", now),
+            }
+        } else if channel == CH_CREATE_GROUP {
+            match decode_create_group(data) {
+                ok(g) => self.create_group(id, g.name, g.password, g.kind, now),
+                err(e) => self.warn_about(id, "bad create_group: {e}", now),
+            }
+        } else if channel == CH_SET_GROUP {
+            match decode_set_group(data) {
+                ok(j) => if self.may_use_groups(id) {
+                    _ = self.join_group(id, j.group, j.password)
+                },
+                err(e) => self.warn_about(id, "bad set_group: {e}", now),
+            }
+        } else if channel == CH_LEAVE_GROUP {
+            if data.is_empty() {
+                if self.config.enable_groups {
+                    self.leave_group(id)
+                }
+            } else {
+                self.warn_about(id, String("bad leave_group"), now)
+            }
+        }
+    }
+
+    fn request_secret(mut self, id: Uuid, version: i32, now: i64) {
+        let legacy = version == COMPAT_2_5 or version == COMPAT_2_6
+        if version != COMPAT_VERSION and not (legacy and self.config.backwards_compatibility) {
+            let text = self.config.incompatible_message.replace("\{version\}", "{COMPAT_VERSION}")
+            self.out.push(Action.Chat(id, plain(text), false))
+            var hint = String()
+            if legacy {
+                hint = String("; set backwards_compatibility = true in plugins/earshot/config.toml to let it in")
+            }
+            self.warn_about(id, "incompatible voice chat version {version}{hint}", now)
+            return
+        }
+        if self.sessions[id].secret != none or self.sessions[id].answer_at != none {
+            self.warn_about(id, String("asked for a secret again; ignored"), now)
+            return
+        }
+        self.sessions[id].compat = some(version)
+        self.out.push(Action.Persist(id))
+        if not self.available {
+            // `resume` sends the secret once the socket is open.
+            self.warn_about(id, String("asked for a secret, but the voice socket isn't open"), now)
+            return
+        }
+        if self.sessions[id].announced {
+            self.start_voice(id)
+        } else {
+            self.sessions[id].answer_at = some(now + ANNOUNCE_WAIT)
+        }
+    }
+
+    /// A client has said, in play, which channels it takes, so an answer it's waiting for can go
+    /// out. It's never sent twice: a client that gets two secrets can end up with no connection.
+    pub fn announced(mut self, id: Uuid) {
+        if not self.sessions.contains(id) {
+            return
+        }
+        self.sessions[id].announced = true
+        if self.sessions[id].answer_at != none {
+            self.start_voice(id)
+        }
+    }
+
+    /// Sends a compatible client every state and group, then a fresh secret.
+    fn start_voice(mut self, id: Uuid) {
+        self.sessions[id].answer_at = none
+        let version = self.version(id)
+        var all = List<PlayerState>()
+        for (_, s) in self.sessions {
+            all.push(s.state.copy())
+        }
+        let states = if version == COMPAT_2_5 { CH_PLAYER_STATES } else { CH_STATES }
+        self.out.push(Action.Payload(id, String(states), encode_states(all, version)))
+        for (_, g) in self.groups {
+            self.out.push(Action.Payload(id, String(CH_ADD_GROUP), encode_group(g.info())))
+        }
+        let bytes = random(KEY_LEN)
+        let connection = random_uuid()
+        let cipher = match Cipher.new(bytes.copy(), version == COMPAT_2_5) {
+            ok(c) => c,
+            err(e) => {
+                self.out.push(Action.Warn("couldn't set up a cipher: {e}"))
+                return
+            },
+        }
+        var port = self.port
+        var voice_host = self.config.voice_host.copy()
+        if version == COMPAT_2_5 {
+            if let n = i64.parse(voice_host) {
+                if n > 0 and n < 65536 {
+                    port = i32.wrap(n)
+                    voice_host = String()
+                }
+            }
+        }
+        let c = self.config.copy()
+        let info = SecretInfo {
+            secret: bytes.copy(), connection: connection, port: port, player: id, codec: c.codec,
+            mtu: i32.wrap(c.mtu_size), distance: c.max_voice_distance, keep_alive: i32.wrap(c.keep_alive),
+            groups: c.enable_groups, voice_host: voice_host, recording: c.allow_recording,
+        }
+        self.sessions[id].secret = some(Secret { bytes: bytes, connection: connection, cipher: cipher })
+        self.connections.insert(connection, id)
+        self.out.push(Action.Payload(id, String(CH_SECRET), encode_secret(info, version)))
+    }
+
+    fn client_state(mut self, id: Uuid, muted: bool, disabled: bool) {
+        if self.sessions[id].state.muted == muted and self.sessions[id].state.disabled == disabled {
+            return
+        }
+        self.sessions[id].state.muted = muted
+        self.sessions[id].state.disabled = disabled
+        self.out.push(Action.Persist(id))
+        self.broadcast_state(id)
+    }
+
+    // --- groups ----------------------------------------------------------------------------------
+
+    fn may_use_groups(mut self, id: Uuid) -> bool {
+        if not self.config.enable_groups {
+            return false
+        }
+        if not self.sessions[id].perms.groups {
+            self.out.push(Action.Chat(id, error(String(NO_PERMISSION)), true))
+            return false
+        }
+        return true
+    }
+
+    fn create_group(mut self, id: Uuid, name: own String, password: own String?, kind: u16, now: i64) {
+        if not self.may_use_groups(id) {
+            return
+        }
+        if not valid_name(name) {
+            self.warn_about(id, String("tried to make a group with an invalid name"), now)
+            return
+        }
+        if let p = password {
+            if not valid_password(p) {
+                self.warn_about(id, String("tried to make a group with an invalid password"), now)
+                return
+            }
+        }
+        let group = Group { id: random_uuid(), name: name, password: password, kind: kind_of(kind) }
+        let group_id = group.id
+        let info = encode_group(group.info())
+        self.groups.insert(group_id, group)
+        self.out.push(Action.PersistGroups)
+        self.broadcast(CH_ADD_GROUP, info)
+        self.enter(id, some(group_id))
+        self.out.push(Action.Payload(id, String(CH_JOINED_GROUP), encode_joined_group(some(group_id), false)))
+        self.cleanup_groups()
+    }
+
+    /// Puts a player in a group, or out of any, and tells everyone.
+    fn enter(mut self, id: Uuid, group: Uuid?) {
+        self.sessions[id].state.group = group
+        self.out.push(Action.Persist(id))
+        self.broadcast_state(id)
+    }
+
+    /// Joins a group there is. False for a wrong password.
+    fn join_group(mut self, id: Uuid, group: Uuid, password: own String?) -> bool {
+        if self.sessions[id].state.group == some(group) {
+            return true
+        }
+        var required: String? = none
+        if let g = self.groups.find(group) {
+            required = g.password.copy()
+        } else {
+            return false
+        }
+        if let wanted = required {
+            if not same(wanted.to_bytes(), (password ?? String()).to_bytes()) {
+                self.out.push(Action.Payload(id, String(CH_JOINED_GROUP), encode_joined_group(none, true)))
+                return false
+            }
+        }
+        self.enter(id, some(group))
+        self.out.push(Action.Payload(id, String(CH_JOINED_GROUP), encode_joined_group(some(group), false)))
+        self.cleanup_groups()
+        return true
+    }
+
+    fn leave_group(mut self, id: Uuid) {
+        self.enter(id, none)
+        self.out.push(Action.Payload(id, String(CH_JOINED_GROUP), encode_joined_group(none, false)))
+        self.cleanup_groups()
+    }
+
+    /// Removes groups with nobody in them.
+    fn cleanup_groups(mut self) {
+        var empty = List<Uuid>()
+        for (gid, g) in self.groups {
+            if g.persistent {
+                continue
+            }
+            var used = false
+            for (_, s) in self.sessions {
+                if s.state.group == some(gid) {
+                    used = true
+                    break
+                }
+            }
+            if not used {
+                empty.push(gid)
+            }
+        }
+        for gid in empty {
+            _ = self.groups.remove(gid)
+            self.broadcast(CH_REMOVE_GROUP, encode_uuid(gid))
+            self.out.push(Action.PersistGroups)
+        }
+    }
+
+    pub fn all_groups(self) -> List<Group> {
+        var all = List<Group>()
+        for (_, g) in self.groups {
+            all.push(g.copy())
+        }
+        return all
+    }
+
+    // --- datagrams -------------------------------------------------------------------------------
+
+    /// The datagram that carries `packet` to a player, sealed with their secret.
+    fn sealed_for(self, id: Uuid, packet: List<u8>) -> List<u8>? {
+        if let s = self.sessions.find(id) {
+            if let secret = s.secret {
+                return some(server_envelope(secret.cipher.seal(packet)))
+            }
+        }
+        return none
+    }
+
+    fn peer_of(self, id: Uuid) -> u64? {
+        if let s = self.sessions.find(id) {
+            if let link = s.link {
+                return some(link.peer)
+            }
+        }
+        return none
+    }
+
+    fn send(mut self, id: Uuid, packet: List<u8>) {
+        let peer = self.peer_of(id) else return
+        let datagram = self.sealed_for(id, packet) else return
+        self.out.push(Action.Datagram(peer, datagram))
+    }
+
+    fn find_sender(self, connection: Uuid) -> Uuid? {
+        if let id = self.connections.get(connection) {
+            return some(id)
+        }
+        // Older clients send their player's id where the connection's belongs.
+        if self.config.backwards_compatibility {
+            if let s = self.sessions.find(connection) {
+                if let version = s.compat {
+                    if version < COMPAT_VERSION and s.secret != none {
+                        return some(connection)
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    /// A datagram from the endpoint `peer`. `stale` says it waited too long to still be spoken audio.
+    pub fn datagram(mut self, peer: u64, data: List<u8>, stale: bool, now: i64) {
+        let (connection, sealed) = match open_client_envelope(data) {
+            ok(v) => v,
+            err(_) => return,
+        }
+        let id = match self.find_sender(connection) {
+            some(found) => found,
+            none => {
+                if self.config.allow_pings and connection == ping_id() and sealed.len() <= PING_BYTES {
+                    self.out.push(Action.Datagram(peer, sealed))
+                }
+                return
+            },
+        }
+        let legacy = self.version(id) < COMPAT_VERSION
+        var opened: List<u8>? = none
+        if let found = self.sessions.find(id) {
+            if let secret = found.secret {
+                opened = secret.cipher.open(sealed)
+            }
+        }
+        let body = opened else return
+        let packet = match decode_client_packet(body, legacy) {
+            ok(p) => p,
+            err(_) => return,
+        }
+        match packet {
+            ClientPacket.Authenticate => {
+                let answer = if legacy { List<u8>() } else { nonce(self.server_key, connection, peer) }
+                if let reply = self.sealed_for(id, encode_authenticate_ack(answer)) {
+                    self.out.push(Action.Datagram(peer, reply))
+                }
+            },
+            ClientPacket.ConnectionCheck(given) => {
+                if legacy or same(given, nonce(self.server_key, connection, peer)) {
+                    self.check_connection(id, peer, now)
+                }
+            },
+            _ => {
+                let link = self.sessions[id].link else return
+                if link.peer != peer {
+                    return
+                }
+                if legacy {
+                    self.explain(id, packet, now)
+                }
+                if self.sessions[id].udp.over(now) {
+                    self.drop_voice(id)
+                    self.sessions[id].kicked = true
+                    self.out.push(Action.Kick(id, self.config.rate_limit_message.copy()))
+                    return
+                }
+                match packet {
+                    ClientPacket.Mic(opus, seq, whisper) => {
+                        if not stale {
+                            self.speak(id, opus.copy(), seq, whisper)
+                        }
+                    },
+                    ClientPacket.Ping(ping, _) => self.pong(id, ping, now),
+                    ClientPacket.KeepAlive => self.sessions[id].link = some(Link { peer: peer, last_response: now }),
+                    _ => {},
+                }
+            },
+        }
+    }
+
+    /// Clients before 2.6 don't know they can be force muted or disabled, so they're told above
+    /// the hotbar when it matters.
+    fn explain(mut self, id: Uuid, packet: ClientPacket, now: i64) {
+        if now < self.sessions[id].next_notice {
+            return
+        }
+        var text: str = ""
+        match packet {
+            ClientPacket.Mic(_, _, _) => if self.sessions[id].state.force_muted {
+                text = MAY_NOT_SPEAK
+            },
+            ClientPacket.KeepAlive => if self.sessions[id].state.force_disabled {
+                text = MAY_NOT_LISTEN
+            },
+            _ => {},
+        }
+        if not text.is_empty() {
+            self.sessions[id].next_notice = now + NOTICE_COOLDOWN
+            self.out.push(Action.Chat(id, error(String(text)), true))
+        }
+    }
+
+    fn check_connection(mut self, id: Uuid, peer: u64, now: i64) {
+        if let link = self.sessions[id].link {
+            if link.peer == peer {
+                self.send(id, encode_connection_check_ack())
+            }
+            return
+        }
+        // A label belongs to one player at a time.
+        if let other = self.peers.get(peer) {
+            if let s = mut self.sessions.find(other) {
+                s.link = none
+            }
+        }
+        self.sessions[id].link = some(Link { peer: peer, last_response: now })
+        self.peers.insert(peer, id)
+        self.sessions[id].state.disconnected = false
+        self.broadcast_state(id)
+        self.send(id, encode_connection_check_ack())
+    }
+
+    fn voice_of(self, id: Uuid) -> Voice? {
+        let s = self.sessions.find(id) else return none
+        var kind = 0u16
+        if let g = s.state.group {
+            if let found = self.groups.find(g) {
+                kind = found.kind
+            }
+        }
+        return some(Voice {
+            id: id, at: s.at, group: s.state.group, group_kind: kind,
+            hears: s.link != none and not s.state.disabled and not s.state.force_disabled and not s.state.disconnected,
+            silenced: s.state.force_muted or s.state.force_disabled,
+            spectator: s.spectator, camera: s.camera,
+        })
+    }
+
+    fn speak(mut self, id: Uuid, opus: own List<u8>, seq: i64, whisper: bool) {
+        if opus.len() > MAX_OPUS {
+            return
+        }
+        let speaker = self.voice_of(id) else return
+        if speaker.silenced {
+            return
+        }
+        var all = List<Voice>()
+        for (other, _) in self.sessions {
+            if let v = self.voice_of(other) {
+                all.push(v)
+            }
+        }
+        let ranges = Ranges {
+            voice: self.config.max_voice_distance, whisper: self.config.whisper_distance, broadcast: self.config.broadcast_range,
+            spectator_interaction: self.config.spectator_interaction, spectator_possession: self.config.spectator_player_possession,
+        }
+        let sound = Sound { channel: id, sender: id, opus: opus, seq: seq }
+        var group_packet: List<u8>? = none
+        var player_packet: List<u8>? = none
+        var place_packet: List<u8>? = none
+        for heard in route(speaker, all, whisper, ranges) {
+            match heard {
+                Heard.Group(to) => {
+                    if group_packet == none {
+                        group_packet = some(encode_group_sound(sound.copy()))
+                    }
+                    self.send(to, group_packet!.copy())
+                },
+                Heard.Player(to, far, quiet) => {
+                    if player_packet == none {
+                        player_packet = some(encode_player_sound(sound.copy(), far, quiet))
+                    }
+                    self.send(to, player_packet!.copy())
+                },
+                Heard.Location(to, x, y, z, far) => {
+                    if place_packet == none {
+                        place_packet = some(encode_location_sound(sound.copy(), x, y, z, far))
+                    }
+                    self.send(to, place_packet!.copy())
+                },
+            }
+        }
+    }
+
+    // --- time ------------------------------------------------------------------------------------
+
+    pub fn tick(mut self, now: i64) {
+        if now - self.last_keep_alive >= self.config.keep_alive {
+            self.last_keep_alive = now
+            self.keep_alive(now)
+        }
+        self.enforce(now)
+        self.run_tests(now)
+        self.answer_waiting(now)
+    }
+
+    fn answer_waiting(mut self, now: i64) {
+        var due = List<Uuid>()
+        for (id, s) in self.sessions {
+            if let at = s.answer_at {
+                if now >= at and self.available {
+                    due.push(id)
+                }
+            }
+        }
+        for id in due {
+            self.start_voice(id)
+        }
+    }
+
+    fn keep_alive(mut self, now: i64) {
+        var silent = List<Uuid>()
+        for (id, s) in self.sessions {
+            if let link = s.link {
+                if now - link.last_response >= self.config.keep_alive * 10 {
+                    silent.push(id)
+                }
+            }
+        }
+        for id in silent {
+            let name = self.sessions[id].state.name.copy()
+            self.out.push(Action.Info("{name}'s voice connection timed out"))
+            self.drop_voice(id)
+            self.sessions[id].state.disconnected = true
+            self.broadcast_state(id)
+            if self.available {
+                self.start_voice(id)
+            }
+        }
+        for id in self.players() {
+            if self.sessions[id].link != none {
+                self.send(id, encode_keep_alive())
+            }
+        }
+    }
+
+    fn enforce(mut self, now: i64) {
+        var due = List<Uuid>()
+        for (id, s) in self.sessions {
+            if let at = s.deadline {
+                if now >= at {
+                    due.push(id)
+                }
+            }
+        }
+        for id in due {
+            self.sessions[id].deadline = none
+            if self.sessions[id].compat == none {
+                self.sessions[id].kicked = true
+                self.out.push(Action.Kick(id, self.config.kick_message.copy()))
+            }
+        }
+    }
+
+    // --- reload ----------------------------------------------------------------------------------
+
+    pub fn record(self, id: Uuid) -> Record? {
+        let s = self.sessions.find(id) else return none
+        let compat = s.compat else return none
+        return some(Record { compat: compat, muted: s.state.muted, disabled: s.state.disabled, group: s.state.group, camera: s.camera })
+    }
+
+    pub fn restore_group(mut self, group: own Group) {
+        self.groups.insert(group.id, group)
+    }
+
+    /// Takes a player's saved record back in. `resume` then reconnects everyone's voice.
+    pub fn restore(mut self, id: Uuid, record: Record) {
+        if not self.sessions.contains(id) {
+            return
+        }
+        let legacy = record.compat == COMPAT_2_5 or record.compat == COMPAT_2_6
+        if record.compat != COMPAT_VERSION and not (legacy and self.config.backwards_compatibility) {
+            return
+        }
+        self.sessions[id].compat = some(record.compat)
+        self.sessions[id].state.muted = record.muted
+        self.sessions[id].state.disabled = record.disabled
+        if let g = record.group {
+            if self.config.enable_groups and self.groups.contains(g) {
+                self.sessions[id].state.group = some(g)
+            }
+        }
+        if self.sessions[id].spectator {
+            self.sessions[id].camera = record.camera
+        }
+    }
+
+    pub fn resume(mut self) {
+        self.cleanup_groups()
+        if not self.available {
+            return
+        }
+        for id in self.compatible() {
+            if self.sessions[id].secret == none {
+                self.start_voice(id)
+            }
+        }
+    }
+
+    // --- commands --------------------------------------------------------------------------------
+
+    fn report(mut self, to: Uuid?, text: own List<Span>, failure: bool) {
+        self.out.push(Action.Report(to, text, failure))
+    }
+
+    fn refuse(mut self, caller: Caller, text: str) {
+        self.report(caller.id, error(String(text)), true)
+    }
+
+    fn has_mod(self, id: Uuid) -> bool {
+        if let s = self.sessions.find(id) {
+            return s.compat != none
+        }
+        return false
+    }
+
+    fn name_of(self, id: Uuid) -> String {
+        if let s = self.sessions.find(id) {
+            return s.state.name.copy()
+        }
+        return String("that player")
+    }
+
+    /// The caller as a player with the mod, or why not.
+    fn with_mod(mut self, caller: Caller) -> Uuid? {
+        let id = caller.id else {
+            self.refuse(caller, PLAYERS_ONLY)
+            return none
+        }
+        if not self.sessions.contains(id) {
+            return none
+        }
+        if self.sessions[id].compat == none {
+            let text = self.config.mod_required_message.copy()
+            self.report(caller.id, error(text), true)
+            return none
+        }
+        return some(id)
+    }
+
+    pub fn help(mut self, caller: Caller) {
+        var lines: List<String> = [String("/voicechat help")]
+        if caller.admin {
+            lines.push(String("/voicechat test <player>"))
+        }
+        lines.push(String("/voicechat invite <player>"))
+        lines.push(String("/voicechat join <group> [password]"))
+        lines.push(String("/voicechat leave"))
+        self.report(caller.id, plain(lines.join("\n")), false)
+    }
+
+    /// Sends a player 100 pings and says how they fare.
+    pub fn test(mut self, caller: Caller, target: Uuid, now: i64) {
+        if not caller.admin {
+            self.refuse(caller, NO_PERMISSION)
+            return
+        }
+        if not self.available {
+            self.refuse(caller, UNAVAILABLE)
+            return
+        }
+        let name = self.name_of(target)
+        if not self.has_mod(target) {
+            self.report(caller.id, error("{name} doesn't have Simple Voice Chat."), true)
+            return
+        }
+        let peer = self.peer_of(target) else {
+            self.report(caller.id, error("{name}'s voice chat isn't connected."), true)
+            return
+        }
+        if self.tests.contains(target) {
+            self.report(caller.id, error("A test of {name} is already running."), true)
+            return
+        }
+        self.tests.insert(target, PingTest { source: caller.id, peer: peer, started: now })
+        self.report(caller.id, plain("Testing {name}'s voice connection. This takes up to 6 seconds."), false)
+    }
+
+    fn pong(mut self, id: Uuid, ping: Uuid, now: i64) {
+        if let t = mut self.tests.find(id) {
+            if let sent = t.pending.remove(ping) {
+                t.received += 1
+                t.total += now - sent
+            }
+        }
+    }
+
+    fn run_tests(mut self, now: i64) {
+        var finished = List<Uuid>()
+        var tested = List<Uuid>()
+        for (id, _) in self.tests {
+            tested.push(id)
+        }
+        for id in tested {
+            let link = if let s = self.sessions.find(id) { s.link } else { none }
+            let peer = if let l = link { l.peer } else { 0u64 }
+            if peer != self.tests[id].peer {
+                let name = self.name_of(id)
+                let source = self.tests[id].source
+                self.report(source, error("{name}'s voice chat isn't connected."), true)
+                finished.push(id)
+                continue
+            }
+            let sent = self.tests[id].sent
+            let waited = now - self.tests[id].last_sent
+            if sent < PING_COUNT and now - self.tests[id].started < PING_LIMIT {
+                if waited >= PING_SPACING {
+                    let ping = random_uuid()
+                    self.tests[id].pending.insert(ping, now)
+                    self.tests[id].sent += 1
+                    self.tests[id].last_sent = now
+                    self.send(id, encode_ping(ping, now))
+                }
+                continue
+            }
+            if self.tests[id].pending.is_empty() or waited >= PING_LINGER or now - self.tests[id].started >= PING_LIMIT {
+                self.finish_test(id)
+                finished.push(id)
+            }
+        }
+        for id in finished {
+            _ = self.tests.remove(id)
+        }
+    }
+
+    fn finish_test(mut self, id: Uuid) {
+        let name = self.name_of(id)
+        let source = self.tests[id].source
+        let sent = self.tests[id].sent
+        let received = self.tests[id].received
+        if received == 0 {
+            self.report(source, error("The test of {name} timed out: none of {sent} pings came back."), true)
+            return
+        }
+        let average = self.tests[id].total / i64.wrap(received)
+        let loss = (sent - received) * 100 / sent
+        self.report(source, plain("{name}: average round trip {average} ms, {loss}% packet loss."), false)
+    }
+
+    pub fn invite(mut self, caller: Caller, target: Uuid) {
+        let id = self.with_mod(caller) else return
+        if not self.config.enable_groups {
+            self.refuse(caller, GROUPS_OFF)
+            return
+        }
+        let group = self.sessions[id].state.group else {
+            self.refuse(caller, NOT_IN_GROUP)
+            return
+        }
+        var command = "/voicechat join {group}"
+        var group_name = String()
+        if let g = self.groups.find(group) {
+            group_name = g.name.copy()
+            if let password = g.password {
+                command.push_str(" {argument(password)}")
+            }
+        } else {
+            self.refuse(caller, NOT_IN_GROUP)
+            return
+        }
+        let name = self.name_of(target)
+        if not self.has_mod(target) {
+            self.report(caller.id, error("{name} doesn't have Simple Voice Chat."), true)
+            return
+        }
+        let from = self.name_of(id)
+        let message = [
+            Span { text: "{from} invited you to the group " },
+            Span { text: group_name, color: String("gray") },
+            Span { text: String(". ") },
+            Span { text: String("[Accept]"), color: String("green"), run: command, hover: String("Click to join the group") },
+        ].to_list()
+        self.out.push(Action.Chat(target, message, false))
+        self.report(caller.id, plain("Invited {name}."), false)
+    }
+
+    /// Joins the group given by its id or its name.
+    pub fn join_command(mut self, caller: Caller, wanted: String, password: String?) {
+        let id = caller.id else {
+            self.refuse(caller, PLAYERS_ONLY)
+            return
+        }
+        if not self.config.enable_groups {
+            self.refuse(caller, GROUPS_OFF)
+            return
+        }
+        if not self.available {
+            self.refuse(caller, UNAVAILABLE)
+            return
+        }
+        if self.with_mod(caller) == none {
+            return
+        }
+        if not self.sessions[id].perms.groups {
+            self.refuse(caller, NO_PERMISSION)
+            return
+        }
+        var found = List<Uuid>()
+        if let gid = Uuid.parse(wanted) {
+            if self.groups.contains(gid) {
+                found.push(gid)
+            }
+        }
+        if found.is_empty() {
+            for (gid, g) in self.groups {
+                if g.name == wanted {
+                    found.push(gid)
+                }
+            }
+        }
+        if found.is_empty() {
+            self.refuse(caller, NO_SUCH_GROUP)
+            return
+        }
+        if found.len() > 1 {
+            self.report(caller.id, error("Several groups are called {wanted}; use the group's ID."), true)
+            return
+        }
+        let group = found[0]
+        var given: String? = none
+        if let p = password {
+            if not p.is_empty() {
+                given = some(p.copy())
+            }
+        }
+        if not self.join_group(id, group, given) {
+            self.refuse(caller, WRONG_PASSWORD)
+            return
+        }
+        let name = if let g = self.groups.find(group) { g.name.copy() } else { wanted.copy() }
+        self.report(caller.id, plain("You joined {name}."), false)
+    }
+
+    pub fn leave_command(mut self, caller: Caller) {
+        let id = caller.id else {
+            self.refuse(caller, PLAYERS_ONLY)
+            return
+        }
+        if not self.config.enable_groups {
+            self.refuse(caller, GROUPS_OFF)
+            return
+        }
+        if self.with_mod(caller) == none {
+            return
+        }
+        if self.sessions[id].state.group == none {
+            self.refuse(caller, NOT_IN_GROUP)
+            return
+        }
+        self.leave_group(id)
+        self.report(caller.id, plain(String(LEFT_GROUP)), false)
+    }
+
+    /// The group names, written as a command takes them.
+    pub fn suggestions(self) -> List<String> {
+        var seen = Set<String>()
+        var all = List<String>()
+        for (_, g) in self.groups {
+            if not seen.contains(g.name) {
+                seen.insert(g.name.copy())
+                all.push(argument(g.name))
+            }
+        }
+        return all
+    }
+}

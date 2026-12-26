@@ -1,0 +1,299 @@
+module config
+
+// plugins/earshot/config.toml. The keys are those of Simple Voice Chat's server settings.
+
+import std.toml.{Toml, parse}
+
+pub const DEFAULT_PORT: i64 = 24454
+
+pub struct Config {
+    pub port: i64 = 24454
+    pub bind_address: String = ""
+    pub max_voice_distance: f64 = 48.0
+    pub whisper_distance: f64 = 24.0
+    /// 0 VOIP, 1 AUDIO, 2 RESTRICTED_LOWDELAY, as clients number them.
+    pub codec: u8 = 0
+    pub mtu_size: i64 = 1275
+    pub tcp_rate_limit: i64 = 16
+    pub keep_alive: i64 = 1000
+    pub enable_groups: bool = true
+    pub voice_host: String = ""
+    pub allow_recording: bool = true
+    pub spectator_interaction: bool = false
+    pub spectator_player_possession: bool = false
+    pub force_voice_chat: bool = false
+    pub login_timeout: i64 = 10000
+    pub broadcast_range: f64 = -1.0
+    pub allow_pings: bool = true
+    pub backwards_compatibility: bool = false
+    pub kick_message: String = "This server requires the Simple Voice Chat mod."
+    pub mod_required_message: String = "You need the Simple Voice Chat mod to do that."
+    pub incompatible_message: String = "Your version of Simple Voice Chat doesn't work with this server. Install a version with compatibility \{version\}."
+    pub rate_limit_message: String = "Kicked for sending voice chat data too fast."
+}
+
+pub const DEFAULT_TOML: str = #"
+# Earshot: proximity voice chat for players with the Simple Voice Chat client mod.
+# Restart the server or run /plugin reload after changing this file.
+
+# The UDP port voice travels on. Open it in your firewall. -1 uses the Minecraft port's number.
+port = 24454
+
+# The IP address to listen on. Empty uses server-ip from server.properties, or all addresses if
+# that's empty or a loopback address. "*" is all addresses, IPv4 and IPv6. Only IP addresses, no
+# host names.
+bind_address = ""
+
+# How far normal speech and whispers carry, in blocks.
+max_voice_distance = 48.0
+whisper_distance = 24.0
+
+# The Opus mode clients encode with: VOIP, AUDIO or RESTRICTED_LOWDELAY.
+codec = "VOIP"
+
+# The most bytes of one voice packet, 512 to 2048.
+mtu_size = 1275
+
+# Payloads a player may send per second on average before they're kicked. -1 turns this off.
+tcp_rate_limit = 16
+
+# Milliseconds between keep-alive packets, at least 1000.
+keep_alive = 1000
+
+# Whether players may make and join voice groups.
+enable_groups = true
+
+# The address clients connect to for voice, "host" or "host:port", when it differs from the
+# Minecraft one. Empty means the address they joined with.
+voice_host = ""
+
+# Whether clients may record what they hear.
+allow_recording = true
+
+# Spectators are heard from where they are.
+spectator_interaction = false
+# A spectator looking through a player's eyes is heard by that player.
+spectator_player_possession = false
+
+# Kicks players without a compatible voice chat mod after login_timeout milliseconds.
+force_voice_chat = false
+login_timeout = 10000
+
+# How far sound packets are sent, in blocks. -1 sends them as far as they can be heard.
+broadcast_range = -1.0
+
+# Whether the server answers voice chat server list pings.
+allow_pings = true
+
+# Whether clients of Simple Voice Chat 2.5 and 2.6 may connect. Turn this on if your players
+# use 2.6, such as the 2.6.28 release for Minecraft 26.4.1.
+backwards_compatibility = false
+
+# Messages shown to players. {version} in incompatible_message is the compatibility version needed.
+kick_message = "This server requires the Simple Voice Chat mod."
+mod_required_message = "You need the Simple Voice Chat mod to do that."
+incompatible_message = "Your version of Simple Voice Chat doesn't work with this server. Install a version with compatibility {version}."
+rate_limit_message = "Kicked for sending voice chat data too fast."
+"#
+
+struct Source {
+    table: LinkedMap<String, Toml>
+    warnings: List<String> = []
+    seen: Set<String> = Set<String>()
+}
+
+impl Source {
+    fn take(mut self, key: String) -> Toml? {
+        self.seen.insert(key.copy())
+        if let v = self.table.find(key) {
+            return some(v.copy())
+        }
+        return none
+    }
+
+    fn flag(mut self, key: str, default: bool) -> bool {
+        let v = self.take(String(key)) else return default
+        match v {
+            Toml.Bool(b) => return b,
+            _ => {
+                self.warnings.push("{key} should be true or false; using {default}")
+                return default
+            },
+        }
+    }
+
+    fn text(mut self, key: str, default: own String) -> String {
+        let v = self.take(String(key)) else return default
+        match v {
+            Toml.Str(s) => return s.copy(),
+            _ => {
+                self.warnings.push("{key} should be a string; using the default")
+                return default
+            },
+        }
+    }
+
+    /// A whole number from `low` to `high`, clamped into them.
+    fn whole(mut self, key: str, default: i64, low: i64, high: i64) -> i64 {
+        let v = self.take(String(key)) else return default
+        match v {
+            Toml.Int(n) => {
+                let kept = n.max(low).min(high)
+                if kept != n {
+                    self.warnings.push("{key} = {n} is outside {low} to {high}; using {kept}")
+                }
+                return kept
+            },
+            _ => {
+                self.warnings.push("{key} should be a whole number; using {default}")
+                return default
+            },
+        }
+    }
+
+    fn number(mut self, key: str, default: f64, low: f64, high: f64) -> f64 {
+        let v = self.take(String(key)) else return default
+        let n = match v {
+            Toml.Int(i) => f64.nearest(i),
+            Toml.Float(f) => f,
+            _ => {
+                self.warnings.push("{key} should be a number; using {default}")
+                return default
+            },
+        }
+        if n != n {
+            self.warnings.push("{key} isn't a number; using {default}")
+            return default
+        }
+        let kept = n.max(low).min(high)
+        if kept != n {
+            self.warnings.push("{key} = {n} is outside {low} to {high}; using {kept}")
+        }
+        return kept
+    }
+}
+
+/// The settings in `text`, and what was wrong with it. Text that isn't TOML gives the defaults.
+pub fn read(text: String) -> (Config, List<String>) {
+    var table = LinkedMap<String, Toml>()
+    match parse(text) {
+        ok(doc) => if let Toml.Table(t) = doc { table = t },
+        err(e) => return (Config {}, ["config.toml isn't valid TOML, using the defaults: {e.message}"]),
+    }
+    var s = Source { table: table.copy() }
+    let d = Config {}
+    var port = s.whole("port", d.port, -1, 65535)
+    if port != -1 and port < 1024 {
+        s.warnings.push("port must be -1 or from 1024 to 65535; using {DEFAULT_PORT}")
+        port = DEFAULT_PORT
+    }
+    var bind_address = s.text("bind_address", d.bind_address)
+    if not (bind_address.is_empty() or bind_address == "*" or is_ip(bind_address)) {
+        s.warnings.push("bind_address must be empty, * or an IP address, not '{bind_address}'; using the default")
+        bind_address = String()
+    }
+    let codec_name = s.text("codec", String("VOIP"))
+    var codec = 0u8
+    if codec_name == "AUDIO" {
+        codec = 1
+    } else if codec_name == "RESTRICTED_LOWDELAY" {
+        codec = 2
+    } else if codec_name != "VOIP" {
+        s.warnings.push("codec must be VOIP, AUDIO or RESTRICTED_LOWDELAY, not '{codec_name}'; using VOIP")
+    }
+    let c = Config {
+        port: port,
+        bind_address: bind_address,
+        max_voice_distance: s.number("max_voice_distance", d.max_voice_distance, 1.0, 1000000.0),
+        whisper_distance: s.number("whisper_distance", d.whisper_distance, 1.0, 1000000.0),
+        codec: codec,
+        mtu_size: s.whole("mtu_size", d.mtu_size, 512, 2048),
+        tcp_rate_limit: s.whole("tcp_rate_limit", d.tcp_rate_limit, -1, 1024),
+        keep_alive: s.whole("keep_alive", d.keep_alive, 1000, 2147483647),
+        enable_groups: s.flag("enable_groups", d.enable_groups),
+        voice_host: s.text("voice_host", d.voice_host),
+        allow_recording: s.flag("allow_recording", d.allow_recording),
+        spectator_interaction: s.flag("spectator_interaction", d.spectator_interaction),
+        spectator_player_possession: s.flag("spectator_player_possession", d.spectator_player_possession),
+        force_voice_chat: s.flag("force_voice_chat", d.force_voice_chat),
+        login_timeout: s.whole("login_timeout", d.login_timeout, 100, 2147483647),
+        broadcast_range: s.number("broadcast_range", d.broadcast_range, -1.0, 1000000.0),
+        allow_pings: s.flag("allow_pings", d.allow_pings),
+        backwards_compatibility: s.flag("backwards_compatibility", d.backwards_compatibility),
+        kick_message: s.text("kick_message", d.kick_message),
+        mod_required_message: s.text("mod_required_message", d.mod_required_message),
+        incompatible_message: s.text("incompatible_message", d.incompatible_message),
+        rate_limit_message: s.text("rate_limit_message", d.rate_limit_message),
+    }
+    for (key, _) in table {
+        if not s.seen.contains(key) {
+            s.warnings.push("unknown setting '{key}'")
+        }
+    }
+    return (c, s.warnings)
+}
+
+/// Whether `text` is an IPv4 or IPv6 address, in full or shortened form.
+pub fn is_ip(text: String) -> bool {
+    if text.contains(":") {
+        let bytes = text.to_bytes()
+        var colons = 0
+        for b in bytes {
+            let hex = (b >= u8.wrap('0') and b <= u8.wrap('9')) or (b >= u8.wrap('a') and b <= u8.wrap('f')) or (b >= u8.wrap('A') and b <= u8.wrap('F'))
+            if b == u8.wrap(':') {
+                colons += 1
+            } else if not hex and b != u8.wrap('.') {
+                return false
+            }
+        }
+        return colons >= 2 and colons <= 7
+    }
+    let parts = text.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for part in parts {
+        let n = i64.parse(part) else return false
+        if n < 0 or n > 255 or part.len() > 3 {
+            return false
+        }
+    }
+    return true
+}
+
+fn loopback(ip: String) -> bool {
+    return ip.starts_with("127.") or ip == "::1"
+}
+
+/// Where to listen, as the server's UDP listener takes it, out of the settings and what
+/// server.properties says. Every address is two listeners, IPv4's first: an IPv6 one takes no
+/// IPv4 players.
+pub fn listen_address(c: Config, server_ip: String, server_port: i64) -> List<String> {
+    let port = if c.port == -1 { server_port } else { c.port }
+    var ip = c.bind_address.copy()
+    if ip.is_empty() {
+        ip = if server_ip.is_empty() or loopback(server_ip) or not is_ip(server_ip) { String("*") } else { server_ip.copy() }
+    }
+    if ip == "*" or ip == "::" {
+        return ["0.0.0.0:{port}", "[::]:{port}"].to_list()
+    }
+    if ip.contains(":") {
+        return ["[{ip}]:{port}"].to_list()
+    }
+    return ["{ip}:{port}"].to_list()
+}
+
+/// `key`'s value in the text of a server.properties file.
+pub fn property(text: String, key: str) -> String? {
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("#") {
+            continue
+        }
+        let at = trimmed.find("=") else continue
+        if trimmed[..at].trim() == key {
+            return some(trimmed[at + 1..].trim())
+        }
+    }
+    return none
+}

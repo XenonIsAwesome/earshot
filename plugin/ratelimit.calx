@@ -1,0 +1,36 @@
+module ratelimit
+
+// A leaky bucket over a five-second window: `rate` events a second on average, with bursts up to
+// five seconds' worth. Time is in milliseconds and comes from the caller.
+
+const WINDOW_SECONDS: i64 = 5
+
+pub struct RateLimiter {
+    rate: i64
+    level: f64 = 0.0
+    last: i64 = 0
+    started: bool = false
+}
+
+impl RateLimiter {
+    /// A limiter of `rate` a second. 0 or less limits nothing.
+    pub fn new(rate: i64) -> RateLimiter {
+        return RateLimiter { rate: rate }
+    }
+
+    /// Counts one event at `now`, and says whether that's too many.
+    pub fn over(mut self, now: i64) -> bool {
+        if self.rate <= 0 {
+            return false
+        }
+        if not self.started {
+            self.started = true
+            self.last = now
+        }
+        let passed = (now - self.last).max(0)
+        self.last = now
+        self.level = (self.level - f64.nearest(passed * self.rate) / 1000.0).max(0.0)
+        self.level += 1.0
+        return self.level > f64.nearest(self.rate * WINDOW_SECONDS)
+    }
+}

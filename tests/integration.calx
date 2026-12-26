@@ -1,0 +1,709 @@
+// Runs Calcite with the built plugin and drives it with fake clients.
+//
+//   calx run --release tests/integration.calx
+//
+// after tools/setup.calx. It builds the plugin first. CALCITE names another server program.
+
+import client.{World}
+import server.{PORT, Server, VOICE_PORT, build}
+import earshot.proto.{GroupInfo, PlayerState, TYPE_GROUP_SOUND, TYPE_LOCATION_SOUND, TYPE_PLAYER_SOUND, ping_id}
+import earshot.wire.{Writer}
+import std.fs.{absolute, write_text}
+import std.net.{Address, Event, Udp, resolve}
+import std.uuid.{Uuid}
+
+const WAIT: i64 = 8000
+
+fn check(held: bool, what: str) ! String {
+    if not held {
+        fail "failed: {what}"
+    }
+}
+
+fn step(w: mut World, end: i64, what: str) ! String {
+    if w.now() > end {
+        fail "timed out waiting for {what}"
+    }
+    try w.pump(10)
+}
+
+/// Waits until every listed client has a voice connection.
+fn wait_connected(w: mut World, who: List<usize>) ! String {
+    let end = w.now() + WAIT
+    loop {
+        var all = true
+        for i in who {
+            if not w.clients[i].connected {
+                all = false
+            }
+        }
+        if all {
+            return
+        }
+        try step(mut w, end, "the voice connections")
+    }
+}
+
+/// The group a player's last joined_group named.
+fn group_of(w: World, i: usize) -> Uuid ! String {
+    if let joined = w.clients[i].joined {
+        let (group, _) = joined
+        if let g = group {
+            return g
+        }
+    }
+    fail "{w.clients[i].name} isn't in a group"
+}
+
+fn state_of(w: World, i: usize, of: Uuid, what: str) -> PlayerState ! String {
+    if let state = w.clients[i].states.find(of) {
+        return state.copy()
+    }
+    fail String(what)
+}
+
+fn group_info(w: World, i: usize, of: Uuid, what: str) -> GroupInfo ! String {
+    if let g = w.clients[i].groups.find(of) {
+        return g.copy()
+    }
+    fail String(what)
+}
+
+fn nobody() -> Uuid? {
+    return none
+}
+
+fn wait_play(w: mut World, i: usize) ! String {
+    let end = w.now() + WAIT
+    while w.clients[i].id == Uuid.nil() or not w.in_play(i) {
+        if not w.clients[i].closed.is_empty() {
+            fail "{w.clients[i].name} was dropped: {w.clients[i].closed}"
+        }
+        try step(mut w, end, "play")
+    }
+    // The join itself.
+    try w.run(300)
+}
+
+fn wait_chat(w: mut World, i: usize, what: str) ! String {
+    let end = w.now() + WAIT
+    while not said(w.clients[i].chat, what) {
+        if w.now() > end {
+            fail "{w.clients[i].name} never read '{what}'; it read: {w.clients[i].chat.join(" / ")}"
+        }
+        try w.pump(10)
+    }
+}
+
+fn said(chat: List<String>, what: str) -> bool {
+    for line in chat {
+        if line.contains(what) {
+            return true
+        }
+    }
+    return false
+}
+
+fn clear(w: mut World) {
+    for i in 0usize..w.clients.len() {
+        w.clients[i].heard.clear()
+        w.clients[i].chat.clear()
+        w.clients[i].offers.clear()
+        w.clients[i].joined = none
+    }
+}
+
+fn join_voice(w: mut World, name: str, compat: i32 = 21) -> usize ! String {
+    let i = try w.join(String(name), compat)
+    try wait_play(mut w, i)
+    w.clients[i].request_secret(w.net)
+    let end = w.now() + WAIT
+    while w.clients[i].secrets == 0 {
+        try step(mut w, end, "a secret")
+    }
+    try wait_connected(mut w, [i].to_list())
+    return i
+}
+
+/// A client whose channels reach the server only after it has asked for a secret: the answer
+/// waits for them, so that it isn't lost, and goes out once.
+fn late_channels(w: mut World) ! String {
+    println("channels announced late")
+    let i = try w.join(String("Lena"), 21, false)
+    try wait_play(mut w, i)
+    w.clients[i].request_secret(w.net)
+    try w.run(400)
+    try check(w.clients[i].secrets == 0, "nothing is sent before the channels are announced")
+    w.clients[i].announce(w.net, 22)
+    try wait_connected(mut w, [i].to_list())
+    try check(not w.clients[i].states.is_empty(), "the states came too")
+    w.clients[i].announce(w.net, 22)
+    try w.run(1500)
+    try check(w.clients[i].secrets == 1, "one secret, once")
+    w.leave(i)
+    try w.run(300)
+}
+
+/// On a server of its own: the offline mode warning, a voice port another program holds, and a
+/// restart that keeps the players connected.
+fn lifecycle(root: String, bundle: String) ! String {
+    println("a taken port, /restart")
+    var w = try World.new(PORT, VOICE_PORT)
+    let ok(holder) = w.net.bind_udp(String("127.0.0.1"), VOICE_PORT) else fail "can't hold the voice port"
+    // Its IPv6 port too, where the machine has IPv6.
+    var holder6: Udp? = none
+    if let ok(udp) = w.net.bind_udp(String("::1"), VOICE_PORT) {
+        holder6 = some(udp)
+    }
+    var s = try Server.start(root.copy(), "{root}/run/lifecycle", bundle, "", "Trying again", true)
+    match restarted(mut w, s, holder, holder6) {
+        ok => try s.stop(),
+        err(e) => {
+            try s.stop()
+            fail e
+        },
+    }
+}
+
+fn restarted(w: mut World, s: Server, holder: Udp, holder6: Udp?) ! String {
+    try check(s.log().contains("offline mode"), "the offline mode warning")
+    try check(s.log().contains("The voice socket failed") or s.log().contains("Couldn't open the voice socket"), "the bind failure is logged")
+    try check(s.count("Voice chat is ready") == 0, "no voice while the port is taken")
+    holder.close()
+    try s.wait_log("Voice chat is ready", 1, 30000)
+    if let held = holder6 {
+        try s.wait_log("No voice over IPv6", 1, 5000)
+        held.close()
+        try s.wait_log("Voice chat over IPv6 is ready", 1, 60000)
+    }
+    let a = try join_voice(mut w, "Alice")
+    let b = try join_voice(mut w, "Bob")
+    w.clients[a].create_group(w.net, String("Stays"), none, 0)
+    try w.run(500)
+    let group = try group_of(w, a)
+    let secrets = [w.clients[a].secrets, w.clients[b].secrets]
+    w.clients[a].groups.clear()
+    w.clients[b].groups.clear()
+    try s.console(String("restart"))
+    let end = w.now() + 60000
+    while w.clients[a].secrets == secrets[0] or w.clients[b].secrets == secrets[1] {
+        try step(mut w, end, "new secrets after the restart")
+    }
+    try wait_connected(mut w, [a, b].to_list())
+    try w.run(500)
+    try check(w.clients[a].closed.is_empty() and w.clients[b].closed.is_empty(), "nobody was disconnected")
+    try check(w.clients[b].groups.contains(group), "the group survived the restart")
+    w.clients[a].leave_group(w.net)
+    try w.run(400)
+    try place(w, s, a, 0.5, 0.5)
+    try place(w, s, b, 5.5, 0.5)
+    try w.run(800)
+    try talk(mut w, a, 40)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a), "audio flows after the restart")
+}
+
+/// A speaks one frame; everyone gets time to hear it.
+fn talk(w: mut World, speaker: usize, seq: i64, whisper: bool = false) ! String {
+    clear_heard(mut w)
+    let opus: List<u8> = [1, 2, 3, 4, 5]
+    w.clients[speaker].speak(opus, seq, whisper)
+    try w.run(400)
+}
+
+fn clear_heard(w: mut World) {
+    for i in 0usize..w.clients.len() {
+        w.clients[i].heard.clear()
+    }
+}
+
+fn hears(w: World, i: usize, kind: u8, from: usize) -> bool {
+    let sender = w.clients[from].id
+    return w.clients[i].heard.len() == 1 and w.clients[i].heard[0].kind == kind and w.clients[i].heard[0].sender == sender
+}
+
+fn silent(w: World, i: usize) -> bool {
+    return w.clients[i].heard.is_empty()
+}
+
+fn place(w: World, s: Server, i: usize, x: f64, z: f64) ! String {
+    let name = w.clients[i].name.copy()
+    try s.console("tp {name} {x} -60 {z}")
+}
+
+fn main() ! String {
+    let ok(root) = absolute(".") else fail "no folder"
+    try build(root.copy())
+    let bundle = "{root}/run/earshot.calcite"
+    var s = try Server.start(root.copy(), "{root}/run/test", bundle)
+    var w = try World.new(PORT, VOICE_PORT)
+    match scenarios(mut w, s) {
+        ok => {},
+        err(e) => {
+            println("FAILED: {e}")
+            try s.stop()
+            fail "integration tests failed"
+        },
+    }
+    try s.stop()
+    try check(not s.log().contains("Plugin earshot was disabled"), "the plugin was never disabled")
+    try check(not s.log().contains("panic"), "nothing panicked")
+    try lifecycle(root.copy(), bundle.copy())
+    println("all integration tests passed")
+}
+
+fn scenarios(w: mut World, s: Server) ! String {
+    try handshake(mut w, s)
+    try proximity(mut w, s)
+    try groups(mut w, s)
+    try commands(mut w, s)
+    try ping_and_garbage(mut w)
+    try reconnect(mut w, s)
+    try late_channels(mut w)
+    try reload(mut w, s)
+    try incompatible(mut w)
+    try other_settings(mut w, s)
+}
+
+fn handshake(w: mut World, s: Server) ! String {
+    println("handshake")
+    let a = try join_voice(mut w, "Alice")
+    let secret = w.clients[a].secret.copy() else fail "no secret"
+    try check(secret.port == i32(VOICE_PORT), "the voice port")
+    try check(secret.distance == 48.0 and secret.mtu == 1275 and secret.keep_alive == 1000, "the settings in the secret")
+    try check(secret.player == w.clients[a].id and secret.groups and secret.recording and secret.voice_host.is_empty(), "the secret's player")
+    let b = try join_voice(mut w, "Bob")
+    try w.run(500)
+    let (alice, bob) = (w.clients[a].id, w.clients[b].id)
+    let seen = try state_of(w, a, bob, "Alice never heard of Bob")
+    try check(seen.name == "Bob" and not seen.disconnected, "Bob is connected, as Alice sees him")
+    let other = try state_of(w, b, alice, "Bob never heard of Alice")
+    try check(not other.disconnected, "Alice is connected, as Bob sees her")
+    // Asking again is ignored.
+    w.clients[a].request_secret(w.net)
+    try w.run(500)
+    try check(w.clients[a].secrets == 1, "a second request is ignored")
+    try s.wait_log("asked for a secret again", 1, 2000)
+    // State changes travel.
+    w.clients[b].client_state(w.net, true, false)
+    try w.run(400)
+    let muted = try state_of(w, a, bob, "no state")
+    try check(muted.muted and not muted.disabled, "Bob is muted")
+    w.clients[b].client_state(w.net, false, false)
+    try w.run(200)
+    // Keep-alives come and are answered.
+    try w.run(1500)
+    try check(w.clients[a].keep_alives >= 1, "keep-alives arrive")
+}
+
+fn proximity(w: mut World, s: Server) ! String {
+    println("proximity")
+    let (a, b) = (0usize, 1usize)
+    try place(w, s, a, 0.5, 0.5)
+    try place(w, s, b, 10.5, 0.5)
+    try w.run(800)
+    try talk(mut w, a, 7)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a), "Bob hears Alice")
+    let h = w.clients[b].heard[0].copy()
+    let want: List<u8> = [1, 2, 3, 4, 5]
+    try check(h.opus == want and h.seq == 7 and h.distance == 48.0f32 and not h.whisper and h.channel == w.clients[a].id, "what Bob hears")
+    try check(silent(w, a), "Alice doesn't hear herself")
+    try talk(mut w, a, 8, true)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a) and w.clients[b].heard[0].whisper and w.clients[b].heard[0].distance == 24.0f32, "a whisper nearby")
+    try place(w, s, b, 30.5, 0.5)
+    try w.run(400)
+    try talk(mut w, a, 9, true)
+    // As in Simple Voice Chat, the packet goes as far as broadcasts do, and the listener's
+    // client is what makes it silent beyond the distance it names.
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a) and w.clients[b].heard[0].distance == 24.0f32, "a whisper 30 blocks away says 24")
+    try talk(mut w, a, 10)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a), "normal speech does")
+    try place(w, s, b, 100.5, 0.5)
+    try w.run(400)
+    try talk(mut w, a, 11)
+    try check(silent(w, b), "nothing carries 100 blocks")
+    try s.console(String("execute in minecraft:the_nether run tp Bob 0.5 80 0.5"))
+    try w.run(1500)
+    try talk(mut w, a, 12)
+    try check(silent(w, b), "nor to another world")
+    try s.console(String("execute in minecraft:overworld run tp Bob 5.5 -60 0.5"))
+    try w.run(1500)
+    try talk(mut w, a, 13)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a), "back in the overworld")
+    w.clients[b].client_state(w.net, false, true)
+    try w.run(400)
+    try talk(mut w, a, 14)
+    try check(silent(w, b), "a player who turned voice off gets nothing")
+    w.clients[b].client_state(w.net, false, false)
+    try w.run(400)
+}
+
+fn groups(w: mut World, s: Server) ! String {
+    println("groups")
+    let (a, b) = (0usize, 1usize)
+    let c = try join_voice(mut w, "Carol")
+    try place(w, s, c, 3.5, 0.5)
+    try w.run(500)
+    clear(mut w)
+    w.clients[a].create_group(w.net, String("Team"), some(String("secret")), 0)
+    try w.run(500)
+    let joined = w.clients[a].joined else fail "no joined_group"
+    let team = joined.0 else fail "Alice isn't in a group"
+    let info = try group_info(w, b, team, "Bob never heard of the group")
+    try check(info.name == "Team" and info.has_password and info.kind == 0 and not info.persistent and not info.hidden, "the group")
+    let state = try state_of(w, c, w.clients[a].id, "no state")
+    try check(state.group == some(team), "Alice's state has her group")
+    w.clients[b].set_group(w.net, team, some(String("wrong")))
+    try w.run(400)
+    let refused = w.clients[b].joined else fail "no answer"
+    try check(refused.0 == nobody() and refused.1, "a wrong password is refused")
+    w.clients[b].set_group(w.net, team, some(String("secret")))
+    try w.run(400)
+    let accepted = w.clients[b].joined else fail "no answer"
+    try check(accepted.0 == some(team) and not accepted.1, "the right password lets Bob in")
+    try place(w, s, b, 100.5, 0.5)
+    try w.run(500)
+    try talk(mut w, a, 20)
+    try check(hears(w, b, TYPE_GROUP_SOUND, a), "a group member hears from any distance")
+    try check(silent(w, c), "others don't hear a normal group")
+    // Outsiders are heard by group members too.
+    try place(w, s, b, 5.5, 0.5)
+    try w.run(400)
+    try talk(mut w, c, 21)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, c) and hears(w, a, TYPE_PLAYER_SOUND, c), "members hear outsiders nearby")
+    w.clients[b].leave_group(w.net)
+    try w.run(400)
+    let left = w.clients[b].joined else fail "no answer"
+    try check(left.0 == nobody() and not left.1, "Bob left")
+    clear(mut w)
+    w.clients[a].create_group(w.net, String("Open"), none, 1)
+    try w.run(500)
+    let open = try group_of(w, a)
+    try check(not w.clients[a].groups.contains(team), "an empty group is removed")
+    w.clients[b].set_group(w.net, open, none)
+    try w.run(400)
+    try place(w, s, b, 100.5, 0.5)
+    try w.run(400)
+    try talk(mut w, a, 22)
+    try check(hears(w, b, TYPE_GROUP_SOUND, a) and hears(w, c, TYPE_PLAYER_SOUND, a), "an open group is heard nearby too")
+    w.clients[b].leave_group(w.net)
+    w.clients[a].create_group(w.net, String("Alone"), none, 2)
+    try w.run(500)
+    try check(not w.clients[b].groups.contains(open), "the open group went")
+    try place(w, s, b, 5.5, 0.5)
+    try w.run(400)
+    try talk(mut w, c, 23)
+    try check(silent(w, a) and hears(w, b, TYPE_PLAYER_SOUND, c), "an isolated group hears nobody outside")
+    try talk(mut w, a, 24)
+    try check(silent(w, b) and silent(w, c), "nobody outside hears an isolated group")
+    w.clients[a].leave_group(w.net)
+    try w.run(400)
+    // Invalid names are refused.
+    w.clients[a].create_group(w.net, String(" x"), none, 0)
+    try w.run(400)
+    try s.wait_log("invalid name", 1, 2000)
+    try check(w.clients[a].groups.is_empty(), "no group with a bad name")
+}
+
+fn commands(w: mut World, s: Server) ! String {
+    println("commands")
+    let (a, b) = (0usize, 1usize)
+    clear(mut w)
+    w.clients[a].command(w.net, String("voicechat"))
+    try wait_chat(mut w, a, "/voicechat join <group> [password]")
+    try check(not said(w.clients[a].chat, "/voicechat test"), "test is only shown to admins")
+    w.clients[a].command(w.net, String("voicechat invite Bob"))
+    try wait_chat(mut w, a, "not in a group")
+    w.clients[a].create_group(w.net, String("Party Time"), some(String("p w\"")), 0)
+    try w.run(500)
+    let party = try group_of(w, a)
+    clear(mut w)
+    w.clients[a].command(w.net, String("voicechat invite Bob"))
+    try wait_chat(mut w, b, "invited you to the group Party Time")
+    try wait_chat(mut w, a, "Invited Bob")
+    try check(w.clients[b].offers.len() == 1 and w.clients[b].offers[0].starts_with("/voicechat join {party}"), "a clickable invite")
+    let offer = w.clients[b].offers[0].copy()
+    w.clients[b].command(w.net, offer[1..])
+    try wait_chat(mut w, b, "You joined Party Time")
+    w.clients[b].command(w.net, String("voicechat leave"))
+    try wait_chat(mut w, b, "You left the group")
+    w.clients[b].command(w.net, String("voicechat join \"Party Time\" nope"))
+    try wait_chat(mut w, b, "Wrong password")
+    w.clients[b].command(w.net, String("voicechat join Nothing"))
+    try wait_chat(mut w, b, "There's no such group")
+    w.clients[b].suggest(w.net, String("/voicechat join "))
+    try w.run(500)
+    try check(w.clients[b].suggestions.len() > 0 and String.from_utf8(w.clients[b].suggestions.copy()) != some(String()), "suggestions come back")
+    try check(contains_bytes(w.clients[b].suggestions, "Party Time"), "the group's name is suggested")
+    w.clients[a].command(w.net, String("voicechat leave"))
+    try wait_chat(mut w, a, "You left the group")
+    // The connection test, by an operator and from the console.
+    clear(mut w)
+    try s.console(String("op Alice"))
+    try w.run(500)
+    w.clients[a].command(w.net, String("voicechat test Bob"))
+    try wait_chat(mut w, a, "Testing Bob")
+    w.clients[a].command(w.net, String("voicechat test Bob"))
+    try wait_chat(mut w, a, "already running")
+    try wait_chat(mut w, a, "average round trip")
+    try check(said(w.clients[a].chat, " 0% packet loss"), "no pings were lost")
+    try check(w.clients[b].pings == 100, "100 pings went out")
+    try s.console(String("voicechat test Bob"))
+    let end = w.now() + 9000
+    while s.count("average round trip") < 1 {
+        try step(mut w, end, "the console's test")
+    }
+}
+
+fn contains_bytes(all: List<u8>, what: str) -> bool {
+    let needle = what.to_bytes()
+    var i = 0usize
+    while i + needle.len() <= all.len() {
+        if all[i..i + needle.len()] == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Where the machine has IPv6, voice answers on it as the game port does.
+fn ping_over_ipv6(w: World, ping: List<u8>, want: List<u8>) ! String {
+    let ok(udp) = w.net.bind_udp(String("::1"), 0) else {
+        println("  (no IPv6 here)")
+        return
+    }
+    let ok(ips) = resolve(String("::1")) else fail "no IPv6 address"
+    if let err(_) = udp.send_to(ping, Address { ip: ips[0], port: VOICE_PORT }) {
+        fail "can't send over IPv6"
+    }
+    var reply: List<u8> = []
+    let end = w.now() + 3000
+    while reply.is_empty() {
+        var events: List<Event> = []
+        w.net.poll(20, mut events)
+        while let d = udp.receive_from() {
+            reply = d.bytes.copy()
+        }
+        if w.now() > end {
+            fail "no answer to the ping over IPv6"
+        }
+    }
+    try check(reply == want, "the ping comes back over IPv6")
+    udp.close()
+}
+
+fn ping_and_garbage(w: mut World) ! String {
+    println("server list ping, malformed input")
+    let ok(udp) = w.net.bind_udp(String("127.0.0.1"), 0) else fail "no socket"
+    let server = w.clients[0].server
+    var inner = Writer {}
+    inner.uuid(Uuid.new(1, 2))
+    inner.long(123456789)
+    var out = Writer {}
+    out.byte(0xFF)
+    out.uuid(ping_id())
+    out.array(inner.out)
+    if let err(_) = udp.send_to(out.out, server) {
+        fail "can't send"
+    }
+    var reply: List<u8> = []
+    let end = w.now() + 3000
+    while reply.is_empty() {
+        var events: List<Event> = []
+        w.net.poll(20, mut events)
+        while let d = udp.receive_from() {
+            reply = d.bytes.copy()
+        }
+        if w.now() > end {
+            fail "no answer to the server list ping"
+        }
+    }
+    try check(reply == inner.out, "the ping comes back")
+    try ping_over_ipv6(w, out.out.copy(), inner.out.copy())
+    // Rubbish on the voice port and on the channels harms nothing.
+    var junk = List<u8>()
+    for n in 0usize..200usize {
+        junk.push(u8.wrap(n * 7))
+        if let err(_) = udp.send_to(junk.copy(), server) {}
+        var magic: List<u8> = [0xFF]
+        magic.extend(junk.copy())
+        if let err(_) = udp.send_to(magic, server) {}
+    }
+    // Real connection ids with broken ciphertext.
+    let secret = w.clients[0].secret.copy() else fail "no secret"
+    var broken = Writer {}
+    broken.byte(0xFF)
+    broken.uuid(secret.connection)
+    let bytes: List<u8> = [1, 2, 3]
+    broken.array(bytes)
+    if let err(_) = udp.send_to(broken.out, server) {}
+    for channel in ["voicechat:create_group", "voicechat:set_group", "voicechat:client_state", "voicechat:leave_group", "voicechat:request_secret"] {
+        let rubbish: List<u8> = [200, 200, 200]
+        w.clients[0].payload(w.net, channel, rubbish)
+    }
+    udp.close()
+    try w.run(1000)
+    clear(mut w)
+    try talk(mut w, 0, 30)
+    try check(not silent(w, 1), "the server still routes audio")
+}
+
+fn reconnect(w: mut World, s: Server) ! String {
+    println("reconnecting after a timeout")
+    let a = 0usize
+    let secrets = w.clients[a].secrets
+    w.clients[a].alive = false
+    let end = w.now() + 16000
+    while w.clients[a].secrets == secrets {
+        try step(mut w, end, "a new secret after silence")
+    }
+    w.clients[a].alive = true
+    try wait_connected(mut w, [a].to_list())
+    try s.wait_log("timed out", 1, 2000)
+    clear(mut w)
+    try talk(mut w, a, 31)
+    try check(not silent(w, 1), "Alice is heard again")
+}
+
+fn reload(w: mut World, s: Server) ! String {
+    println("/plugin reload")
+    let (a, b) = (0usize, 1usize)
+    w.clients[a].create_group(w.net, String("Stays"), none, 0)
+    w.clients[b].client_state(w.net, true, false)
+    try w.run(500)
+    let group = try group_of(w, a)
+    let secrets = [w.clients[a].secrets, w.clients[b].secrets, w.clients[2].secrets]
+    for i in 0usize..3usize {
+        w.clients[i].states.clear()
+        w.clients[i].groups.clear()
+    }
+    try s.console(String("plugin reload earshot"))
+    let end = w.now() + 15000
+    while w.clients[a].secrets == secrets[0] or w.clients[b].secrets == secrets[1] or w.clients[2].secrets == secrets[2] {
+        try step(mut w, end, "new secrets after the reload")
+    }
+    try wait_connected(mut w, [0usize, 1, 2].to_list())
+    try w.run(500)
+    try check(w.clients[b].groups.contains(group), "the group is still there")
+    let alice = try state_of(w, b, w.clients[a].id, "no state")
+    try check(alice.group == some(group) and not alice.disconnected, "Alice is still in it")
+    let bob = try state_of(w, a, w.clients[b].id, "no state")
+    try check(bob.muted, "Bob is still muted")
+    w.clients[b].client_state(w.net, false, false)
+    w.clients[a].leave_group(w.net)
+    try w.run(400)
+    try place(w, s, a, 0.5, 0.5)
+    try place(w, s, b, 5.5, 0.5)
+    try w.run(800)
+    try talk(mut w, a, 32)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a), "audio flows after the reload")
+}
+
+fn incompatible(w: mut World) ! String {
+    println("an incompatible client")
+    let d = try w.join(String("Dave"), 99)
+    try wait_play(mut w, d)
+    w.clients[d].request_secret(w.net)
+    try wait_chat(mut w, d, "compatibility 21")
+    try w.run(500)
+    try check(w.clients[d].secrets == 0 and w.clients[d].states.is_empty(), "no voice for an incompatible client")
+    w.leave(d)
+    try w.run(500)
+    try check(w.clients[0].removed.contains(w.clients[d].id), "a player who leaves is removed")
+}
+
+/// The number the server gave a player's entity, as its log said when they joined.
+fn entity_id(s: Server, name: str) -> i32 ! String {
+    let text = s.log()
+    let at = text.find("{name}[") else fail "{name} never joined"
+    let rest = text[at..].copy()
+    let from = rest.find("entity id ") else fail "no entity id"
+    let tail = rest[from + 10..].copy()
+    let end = tail.find(" ") else fail "no entity id"
+    let number = i32.parse(tail[..end].copy()) else fail "no entity id"
+    return number
+}
+
+fn other_settings(w: mut World, s: Server) ! String {
+    println("backwards compatibility, spectators, forced voice chat")
+    let config = "backwards_compatibility = true\nforce_voice_chat = true\nlogin_timeout = 3000\nspectator_interaction = true\nspectator_player_possession = true\n"
+    if let err(e) = write_text("{s.dir}/plugins/earshot/config.toml", config) {
+        fail "{e}"
+    }
+    let secrets = w.clients[0].secrets
+    try s.console(String("plugin reload earshot"))
+    let end = w.now() + 15000
+    while w.clients[0].secrets == secrets {
+        try step(mut w, end, "a secret after the reload")
+    }
+    try wait_connected(mut w, [0usize, 1, 2].to_list())
+    let (a, b) = (0usize, 1usize)
+    // Simple Voice Chat 2.6 and 2.5.
+    let six = try join_voice(mut w, "OldSix", 20)
+    let five = try join_voice(mut w, "OldFive", 18)
+    try place(w, s, six, 2.5, 2.5)
+    try place(w, s, five, 2.5, 3.5)
+    try w.run(800)
+    try talk(mut w, six, 40)
+    try check(hears(w, five, TYPE_PLAYER_SOUND, six) and hears(w, a, TYPE_PLAYER_SOUND, six), "a 2.6 client is heard")
+    try talk(mut w, five, 41)
+    try check(hears(w, six, TYPE_PLAYER_SOUND, five) and hears(w, b, TYPE_PLAYER_SOUND, five), "a 2.5 client is heard")
+    let seen = try state_of(w, five, w.clients[a].id, "a 2.5 client got no states")
+    try check(seen.name == "Alice" and not seen.disconnected, "the old state form")
+    // Spectators.
+    try s.console(String("gamemode spectator Alice"))
+    try w.run(800)
+    try talk(mut w, a, 42)
+    try check(hears(w, b, TYPE_LOCATION_SOUND, a), "a spectator is heard from where they are")
+    try s.console(String("spectate Bob Alice"))
+    try w.run(800)
+    try talk(mut w, a, 43)
+    try check(hears(w, b, TYPE_GROUP_SOUND, a) and silent(w, 2), "a spectator watching Bob is heard only by Bob")
+    // The server doesn't say again whom Alice watches, so a reload has to remember.
+    let watching = w.clients[a].secrets
+    try s.console(String("plugin reload earshot"))
+    let again = w.now() + 15000
+    while w.clients[a].secrets == watching {
+        try step(mut w, again, "a secret after the second reload")
+    }
+    try wait_connected(mut w, [a, b, 2usize, six, five].to_list())
+    try w.run(800)
+    try talk(mut w, a, 45)
+    try check(hears(w, b, TYPE_GROUP_SOUND, a) and silent(w, 2), "still heard only by Bob after a reload")
+    try s.console(String("spectate"))
+    try s.console(String("gamemode creative Alice"))
+    // A client can't pass itself off as looking through someone's eyes: a payload of its own
+    // looks just like the packet that says so, with a channel name as long as Alice's number.
+    let number = try entity_id(s, "Alice")
+    try s.console(String("gamemode spectator Bob"))
+    try w.run(800)
+    var forged = Writer {}
+    forged.varint(u32.wrap(number))
+    for _ in 0..number {
+        forged.byte(u8.wrap('a'))
+    }
+    w.clients[b].send(w.net, 22, forged.out)
+    try w.run(400)
+    try talk(mut w, b, 44)
+    try check(hears(w, a, TYPE_LOCATION_SOUND, b) and hears(w, six, TYPE_LOCATION_SOUND, b), "a forged camera changes nothing")
+    try s.console(String("gamemode creative Bob"))
+    try w.run(800)
+    // Forced voice chat: a player who never asks is kicked.
+    let e = try w.join(String("Erin"))
+    try wait_play(mut w, e)
+    let gone = w.now() + 8000
+    while w.clients[e].closed.is_empty() {
+        try step(mut w, gone, "Erin to be kicked")
+    }
+    try check(w.clients[e].closed.contains("requires the Simple Voice Chat mod"), "the kick message")
+    try check(w.clients[a].closed.is_empty() and w.clients[six].closed.is_empty(), "players with the mod stay")
+    // Too many payloads.
+    let f = try join_voice(mut w, "Flood")
+    for _ in 0..200 {
+        w.clients[f].client_state(w.net, true, false)
+    }
+    let kicked = w.now() + 5000
+    while w.clients[f].closed.is_empty() {
+        try step(mut w, kicked, "a flood to be kicked")
+    }
+}

@@ -1,0 +1,144 @@
+// Earshot: the server side of Simple Voice Chat, for Calcite. This file is what runs as the
+// server loads the plugin and on the network thread; the voice server itself lives in the
+// plugin's live instance (instance.calx), and what it does is decided in core.calx.
+
+import calcite.{AbiError, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_LIVE, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CAP_LIVE, CAP_UDP_LISTEN, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, GlobalCtx, LOG_LEVEL_ERROR, MESSAGE_TARGET_GLOBAL, NetCtx, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_OP_LEVEL_2, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Subscription}
+import calcite.abi
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, arg_spec, command_spec}
+import config.{DEFAULT_TOML}
+import instance.{ANNOUNCED_MESSAGE, CAMERA_MESSAGE, PAYLOAD_MESSAGE, create}
+import proto.{CH_ADD_GROUP, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_JOINED_GROUP, CH_LEAVE_GROUP, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_REMOVE_GROUP, CH_REMOVE_STATE, CH_REQUEST_SECRET, CH_SECRET, CH_SET_GROUP, CH_STATE, CH_STATES, CH_UPDATE_STATE}
+import std.nbt.{Tag}
+import wire.{Reader, Writer}
+
+/// The clientbound play packet that moves a client's camera, protocol 779.
+const PACKET_SET_CAMERA: u32 = 96
+/// The serverbound play packet of a client's payloads, protocol 779.
+const PACKET_CUSTOM_PAYLOAD: u32 = 22
+/// The connection of the current net call.
+const CURRENT_CONNECTION: u64 = 0x0900000000000000u64
+
+@plugin(id: "earshot", name: "Earshot", version: "1.0.0", api: "1.22")
+pub struct Earshot {
+    voice: VoicePart
+}
+
+pub struct VoicePart {}
+
+impl Part for VoicePart {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        if not try ctx.has_capability(CAP_LIVE) or not try ctx.has_capability(CAP_UDP_LISTEN) {
+            try ctx.log(LOG_LEVEL_ERROR, "Earshot needs the live and udp_listen capabilities, so voice chat won't work. With require-trusted-plugins=true, add earshot to trusted-plugins and grant udp_listen in plugins/capabilities.toml; see the README.")
+            return
+        }
+        for channel in [CH_REQUEST_SECRET, CH_SECRET, CH_CLIENT_STATE, CH_UPDATE_STATE, CH_STATE, CH_STATES, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_REMOVE_STATE, CH_CREATE_GROUP, CH_SET_GROUP, CH_LEAVE_GROUP, CH_JOINED_GROUP, CH_ADD_GROUP, CH_REMOVE_GROUP] {
+            try ctx.channel_register(String(channel), 1u32 << PROTOCOL_STATE_PLAY)
+        }
+        for (node, granted) in [("voicechat.listen", PERMISSION_DEFAULT_EVERYONE), ("voicechat.speak", PERMISSION_DEFAULT_EVERYONE), ("voicechat.groups", PERMISSION_DEFAULT_EVERYONE), ("voicechat.admin", PERMISSION_DEFAULT_OP_LEVEL_2)] {
+            try ctx.permission_register(String(node), granted)
+        }
+        try commands(ctx)
+        try ctx.config_write_default(String(DEFAULT_TOML))
+        // Registered whatever the config says: a reload can't change which packets a plugin
+        // intercepts, so turning spectator possession on would need a restart.
+        _ = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, PACKET_SET_CAMERA, PRIORITY_OBSERVE)
+        // To see a client announce its channels: until then, nothing sent to it in play arrives.
+        _ = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_SERVERBOUND, PACKET_CUSTOM_PAYLOAD, PRIORITY_OBSERVE)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind == CALL_KIND_LIVE or kind == CALL_KIND_ASYNC or kind == CALL_KIND_COMMAND {
+            return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+        }
+        if kind == CALL_KIND_PACKET {
+            if let err(e) = intercepted(NetCtx { token: token }, Subscription { raw: target }) {
+                log_error(token, "intercepted packet: {e.name()}")
+            }
+            return some(0)
+        }
+        if kind == CALL_KIND_MESSAGE {
+            // A payload from a client, on the network thread, or a message this plugin sent
+            // itself from there, which the live instance takes.
+            let net = NetCtx { token: token }
+            match net.custom_payload_channel() {
+                ok(channel) => {
+                    if let err(e) = forward(net, channel, data) {
+                        log_error(token, "payload: {e.name()}")
+                    }
+                    return some(0)
+                },
+                err(_) => return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create)),
+            }
+        }
+        return none
+    }
+}
+
+fn log_error(token: u64, message: String) {
+    let ctx = NetCtx { token: token }
+    if let err(_) = ctx.log(LOG_LEVEL_ERROR, message) {}
+}
+
+/// Hands a client's payload to the live instance, which can't be reached from the network thread.
+fn forward(net: NetCtx, channel: String, data: List<u8>) ! AbiError {
+    let player = try net.connection_player(Connection { raw: CURRENT_CONNECTION })
+    var w = Writer {}
+    w.long(i64.wrap(player.raw))
+    w.utf(channel)
+    w.raw(data)
+    try net.message_send(MESSAGE_TARGET_GLOBAL, 0, PAYLOAD_MESSAGE, w.out, 0)
+}
+
+/// One of the two packets the plugin watches. A client's payload can be made to look just like a
+/// camera change, so they're told apart by what Calcite knows: only an interception of what the
+/// server sends can be turned on for a connection.
+fn intercepted(net: NetCtx, watched: Subscription) ! AbiError {
+    let body = try net.packet_read()
+    match net.packet_intercept_for(watched, CURRENT_CONNECTION, true) {
+        ok => try camera(net, body),
+        err(_) => if announces_voice(body) {
+            let player = try net.connection_player(Connection { raw: CURRENT_CONNECTION })
+            var w = Writer {}
+            w.long(i64.wrap(player.raw))
+            try net.message_send(MESSAGE_TARGET_GLOBAL, 0, ANNOUNCED_MESSAGE, w.out, 0)
+        },
+    }
+}
+
+/// Whether a payload is a `minecraft:register` that names the channel secrets come on.
+fn announces_voice(body: List<u8>) -> bool {
+    var r = Reader { data: body.copy() }
+    let channel = match r.utf(256) {
+        ok(s) => s,
+        err(_) => return false,
+    }
+    if channel != "minecraft:register" {
+        return false
+    }
+    let names = String.from_utf8(body[r.at..].copy()) else return false
+    return names.split("\0").any(|n| n == CH_SECRET)
+}
+
+fn camera(net: NetCtx, body: List<u8>) ! AbiError {
+    let player = try net.connection_player(Connection { raw: CURRENT_CONNECTION })
+    var w = Writer {}
+    w.long(i64.wrap(player.raw))
+    w.raw(body)
+    try net.message_send(MESSAGE_TARGET_GLOBAL, 0, CAMERA_MESSAGE, w.out, 0)
+}
+
+fn commands(ctx: GlobalCtx) ! AbiError {
+    var one_player = LinkedMap<String, Tag>()
+    one_player.insert(String("single"), Tag.Byte(1))
+    one_player.insert(String("players"), Tag.Byte(1))
+    let none_: List<Tag> = []
+    let target: List<Tag> = [arg_spec("player", String("entity"), one_player, false)]
+    let join: List<Tag> = [arg_spec("group", String("quoted_string"), LinkedMap<String, Tag>(), true), arg_spec("password", String("quoted_string"), LinkedMap<String, Tag>(), false)]
+    _ = try ctx.command_register(command_spec([String("voicechat")], none_.copy(), 0, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("voicechat"), String("help")], none_, 0, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("voicechat"), String("test")], target.copy(), 1, String("voicechat.admin"), "live"))
+    _ = try ctx.command_register(command_spec([String("voicechat"), String("invite")], target, 1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("voicechat"), String("join")], join, 1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("voicechat"), String("leave")], [], 0, String(), "live"))
+}

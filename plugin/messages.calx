@@ -1,0 +1,47 @@
+module messages
+
+// The words players see. Each message is a list of spans, so one can be clicked.
+
+pub struct Span {
+    pub text: String
+    /// A chat colour's name, or empty.
+    pub color: String = ""
+    /// The command a click runs, or empty.
+    pub run: String = ""
+    pub hover: String = ""
+}
+
+pub fn plain(text: own String) -> List<Span> {
+    return [Span { text: text }]
+}
+
+pub fn error(text: own String) -> List<Span> {
+    return [Span { text: text, color: String("red") }]
+}
+
+pub const NO_PERMISSION: str = "You don't have permission to do that."
+pub const PLAYERS_ONLY: str = "Only a player can run this command."
+pub const UNAVAILABLE: str = "Voice chat isn't running on this server."
+pub const GROUPS_OFF: str = "Groups are turned off on this server."
+pub const NOT_IN_GROUP: str = "You're not in a group."
+pub const NO_SUCH_GROUP: str = "There's no such group."
+pub const WRONG_PASSWORD: str = "Wrong password for that group."
+pub const MAY_NOT_SPEAK: str = "You don't have permission to speak."
+pub const MAY_NOT_LISTEN: str = "You don't have permission to use voice chat."
+pub const LEFT_GROUP: str = "You left the group."
+
+/// The text a command's argument takes, quoted where Brigadier needs it.
+pub fn argument(text: String) -> String {
+    var plain_word = not text.is_empty()
+    for b in text.to_bytes() {
+        let fine = (b >= u8.wrap('0') and b <= u8.wrap('9')) or (b >= u8.wrap('a') and b <= u8.wrap('z')) or (b >= u8.wrap('A') and b <= u8.wrap('Z')) or b == u8.wrap('_') or b == u8.wrap('-') or b == u8.wrap('.') or b == u8.wrap('+')
+        if not fine {
+            plain_word = false
+        }
+    }
+    if plain_word {
+        return text.copy()
+    }
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    return "\"{escaped}\""
+}

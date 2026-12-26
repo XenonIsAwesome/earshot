@@ -1,0 +1,19 @@
+// What the native plugin pays: std.crypto's AES-GCM and a fresh IV from the system for a frame.
+
+import earshot.crypto.{Cipher}
+import std.time.{Instant}
+
+const ROUNDS: u64 = 200000
+
+fn main() ! String {
+    let key: List<u8> = [7; 16]
+    let frame: List<u8> = [9; 160]
+    let cipher = try Cipher.new(key)
+    let start = unsafe { Instant.now() }
+    var sum = 0u64
+    for _ in 0u64..ROUNDS {
+        sum += u64(cipher.seal(frame).len())
+    }
+    let nanos = unsafe { Instant.now() }.nanos_since(start)
+    println("std.crypto AES-128-GCM with a random IV, 160-byte frames: {nanos / ROUNDS} ns each (checksum {sum})")
+}

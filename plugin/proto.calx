@@ -1,0 +1,559 @@
+module proto
+
+// The formats unmodified Simple Voice Chat clients speak: plugin channel payloads over the
+// Minecraft connection, and the packets inside the voice datagrams.
+
+import std.uuid.{Uuid}
+import wire.{Reader, Writer}
+
+pub const COMPAT_VERSION: i32 = 21
+/// The compatibility versions of the older clients `backwards_compatibility` lets in.
+pub const COMPAT_2_6: i32 = 20
+pub const COMPAT_2_5: i32 = 18
+pub const MAGIC: u8 = 0xFF
+pub const MAX_OPUS: usize = 1275
+pub const MAX_ENCRYPTED: usize = 2048
+pub const MAX_NAME: usize = 24
+pub const MAX_PASSWORD: usize = 256
+pub const NONCE_LEN: usize = 16
+
+pub const GROUP_NORMAL: u16 = 0
+pub const GROUP_OPEN: u16 = 1
+pub const GROUP_ISOLATED: u16 = 2
+
+/// The id of the server list ping, sent where a connection id would be.
+pub fn ping_id() -> Uuid {
+    return Uuid.new(0x58bc9ae9c7a845e4u64, 0xa11cefbb67199425u64)
+}
+
+// --- channels ------------------------------------------------------------------------------------
+
+pub const CH_REQUEST_SECRET: str = "voicechat:request_secret"
+pub const CH_SECRET: str = "voicechat:secret"
+pub const CH_CLIENT_STATE: str = "voicechat:client_state"
+/// What clients before 2.6 send in place of client_state.
+pub const CH_UPDATE_STATE: str = "voicechat:update_state"
+pub const CH_STATE: str = "voicechat:state"
+pub const CH_STATES: str = "voicechat:states"
+pub const CH_PLAYER_STATE: str = "voicechat:player_state"
+pub const CH_PLAYER_STATES: str = "voicechat:player_states"
+pub const CH_REMOVE_STATE: str = "voicechat:remove_state"
+pub const CH_CREATE_GROUP: str = "voicechat:create_group"
+pub const CH_SET_GROUP: str = "voicechat:set_group"
+pub const CH_LEAVE_GROUP: str = "voicechat:leave_group"
+pub const CH_JOINED_GROUP: str = "voicechat:joined_group"
+pub const CH_ADD_GROUP: str = "voicechat:add_group"
+pub const CH_REMOVE_GROUP: str = "voicechat:remove_group"
+
+// --- payloads ------------------------------------------------------------------------------------
+
+pub struct PlayerState {
+    pub id: Uuid
+    pub name: String
+    pub muted: bool = false
+    pub force_muted: bool = false
+    pub disabled: bool = false
+    pub force_disabled: bool = false
+    pub disconnected: bool = true
+    pub group: Uuid? = none
+}
+
+pub struct SecretInfo {
+    pub secret: List<u8>
+    pub connection: Uuid
+    pub port: i32
+    pub player: Uuid
+    pub codec: u8
+    pub mtu: i32
+    pub distance: f64
+    pub keep_alive: i32
+    pub groups: bool
+    pub voice_host: String
+    pub recording: bool
+}
+
+pub struct GroupInfo {
+    pub id: Uuid
+    pub name: String
+    pub has_password: bool
+    pub persistent: bool
+    pub hidden: bool
+    pub kind: u16
+}
+
+pub struct CreateGroup {
+    pub name: String
+    pub password: String?
+    pub kind: u16
+}
+
+pub struct JoinGroup {
+    pub group: Uuid
+    pub password: String?
+}
+
+fn done(r: Reader) ! String {
+    if r.left() != 0 {
+        fail "{r.left()} bytes left over"
+    }
+}
+
+pub fn encode_request_secret(version: i32) -> List<u8> {
+    var w = Writer {}
+    w.int(version)
+    return w.out
+}
+
+pub fn decode_request_secret(data: List<u8>) -> i32 ! String {
+    var r = Reader { data: data.copy() }
+    let version = try r.int()
+    try done(r)
+    return version
+}
+
+/// The secret payload as clients of `version` read it: the older ones without the connection id.
+pub fn encode_secret(s: SecretInfo, version: i32) -> List<u8> {
+    var w = Writer {}
+    w.raw(s.secret)
+    if version >= COMPAT_VERSION {
+        w.uuid(s.connection)
+    }
+    w.int(s.port)
+    w.uuid(s.player)
+    w.byte(s.codec)
+    w.int(s.mtu)
+    w.double(s.distance)
+    w.int(s.keep_alive)
+    w.flag(s.groups)
+    w.utf(s.voice_host)
+    w.flag(s.recording)
+    return w.out
+}
+
+pub fn decode_secret(data: List<u8>, version: i32) -> SecretInfo ! String {
+    var r = Reader { data: data.copy() }
+    let secret = try r.raw(16)
+    let connection = if version >= COMPAT_VERSION { try r.uuid() } else { Uuid.nil() }
+    let port = try r.int()
+    let player = try r.uuid()
+    let codec = try r.byte()
+    let mtu = try r.int()
+    let distance = try r.double()
+    let keep_alive = try r.int()
+    let groups = try r.flag()
+    let voice_host = try r.utf(32767)
+    let recording = try r.flag()
+    try done(r)
+    return SecretInfo { secret: secret, connection: connection, port: port, player: player, codec: codec, mtu: mtu, distance: distance, keep_alive: keep_alive, groups: groups, voice_host: voice_host, recording: recording }
+}
+
+pub fn encode_client_state(muted: bool, disabled: bool) -> List<u8> {
+    var w = Writer {}
+    w.flag(muted)
+    w.flag(disabled)
+    return w.out
+}
+
+/// (muted, disabled)
+pub fn decode_client_state(data: List<u8>) -> (bool, bool) ! String {
+    var r = Reader { data: data.copy() }
+    let muted = try r.flag()
+    let disabled = try r.flag()
+    try done(r)
+    return (muted, disabled)
+}
+
+/// What clients before 2.6 send: only whether they've turned voice chat off.
+pub fn decode_update_state(data: List<u8>) -> bool ! String {
+    var r = Reader { data: data.copy() }
+    let disabled = try r.flag()
+    try done(r)
+    return disabled
+}
+
+pub fn put_state(w: mut Writer, s: PlayerState) {
+    var flags = 0u8
+    if s.muted { flags |= 1 }
+    if s.force_muted { flags |= 2 }
+    if s.disabled { flags |= 4 }
+    if s.force_disabled { flags |= 8 }
+    if s.disconnected { flags |= 16 }
+    if s.group != none { flags |= 32 }
+    w.byte(flags)
+    w.uuid(s.id)
+    w.utf(s.name)
+    if let g = s.group {
+        w.uuid(g)
+    }
+}
+
+pub fn read_state(r: mut Reader) -> PlayerState ! String {
+    let flags = try r.byte()
+    let id = try r.uuid()
+    let name = try r.utf(256)
+    var group: Uuid? = none
+    if flags & 32 != 0 {
+        group = some(try r.uuid())
+    }
+    return PlayerState {
+        id: id, name: name,
+        muted: flags & 1 != 0, force_muted: flags & 2 != 0, disabled: flags & 4 != 0,
+        force_disabled: flags & 8 != 0, disconnected: flags & 16 != 0, group: group,
+    }
+}
+
+/// The form older clients read, which has one flag for being off and none for being muted.
+pub fn put_legacy_state(w: mut Writer, s: PlayerState) {
+    w.flag(s.disabled or s.force_disabled)
+    w.flag(s.disconnected)
+    w.uuid(s.id)
+    w.utf(s.name)
+    w.flag(s.group != none)
+    if let g = s.group {
+        w.uuid(g)
+    }
+}
+
+pub fn encode_state(s: PlayerState, version: i32) -> List<u8> {
+    var w = Writer {}
+    if version >= COMPAT_VERSION {
+        put_state(mut w, s)
+    } else {
+        put_legacy_state(mut w, s)
+    }
+    return w.out
+}
+
+pub fn encode_states(all: List<PlayerState>, version: i32) -> List<u8> {
+    var w = Writer {}
+    w.int(i32.wrap(all.len()))
+    for s in all {
+        if version >= COMPAT_VERSION {
+            put_state(mut w, s)
+        } else {
+            put_legacy_state(mut w, s)
+        }
+    }
+    return w.out
+}
+
+pub fn decode_state(data: List<u8>) -> PlayerState ! String {
+    var r = Reader { data: data.copy() }
+    let s = try read_state(mut r)
+    try done(r)
+    return s
+}
+
+pub fn decode_states(data: List<u8>) -> List<PlayerState> ! String {
+    var r = Reader { data: data.copy() }
+    let n = try r.int()
+    if n < 0 {
+        fail "negative count"
+    }
+    var all = List<PlayerState>()
+    for _ in 0i32..n {
+        all.push(try read_state(mut r))
+    }
+    try done(r)
+    return all
+}
+
+pub fn encode_uuid(id: Uuid) -> List<u8> {
+    var w = Writer {}
+    w.uuid(id)
+    return w.out
+}
+
+pub fn decode_uuid(data: List<u8>) -> Uuid ! String {
+    var r = Reader { data: data.copy() }
+    let id = try r.uuid()
+    try done(r)
+    return id
+}
+
+fn put_password(w: mut Writer, password: String?) {
+    w.flag(password != none)
+    if let p = password {
+        w.utf(p)
+    }
+}
+
+fn read_password(r: mut Reader) -> String? ! String {
+    if try r.flag() {
+        return some(try r.utf(MAX_PASSWORD))
+    }
+    return none
+}
+
+pub fn encode_create_group(g: CreateGroup) -> List<u8> {
+    var w = Writer {}
+    w.utf(g.name)
+    put_password(mut w, g.password)
+    w.short(g.kind)
+    return w.out
+}
+
+pub fn decode_create_group(data: List<u8>) -> CreateGroup ! String {
+    var r = Reader { data: data.copy() }
+    let name = try r.utf(MAX_NAME)
+    let password = try read_password(mut r)
+    let kind = try r.short()
+    try done(r)
+    return CreateGroup { name: name, password: password, kind: kind }
+}
+
+pub fn encode_set_group(j: JoinGroup) -> List<u8> {
+    var w = Writer {}
+    w.uuid(j.group)
+    put_password(mut w, j.password)
+    return w.out
+}
+
+pub fn decode_set_group(data: List<u8>) -> JoinGroup ! String {
+    var r = Reader { data: data.copy() }
+    let group = try r.uuid()
+    let password = try read_password(mut r)
+    try done(r)
+    return JoinGroup { group: group, password: password }
+}
+
+pub fn encode_joined_group(group: Uuid?, wrong_password: bool) -> List<u8> {
+    var w = Writer {}
+    w.flag(group != none)
+    if let g = group {
+        w.uuid(g)
+    }
+    w.flag(wrong_password)
+    return w.out
+}
+
+pub fn decode_joined_group(data: List<u8>) -> (Uuid?, bool) ! String {
+    var r = Reader { data: data.copy() }
+    var group: Uuid? = none
+    if try r.flag() {
+        group = some(try r.uuid())
+    }
+    let wrong = try r.flag()
+    try done(r)
+    return (group, wrong)
+}
+
+pub fn encode_group(g: GroupInfo) -> List<u8> {
+    var w = Writer {}
+    w.uuid(g.id)
+    w.utf(g.name)
+    w.flag(g.has_password)
+    w.flag(g.persistent)
+    w.flag(g.hidden)
+    w.short(g.kind)
+    return w.out
+}
+
+pub fn decode_group(data: List<u8>) -> GroupInfo ! String {
+    var r = Reader { data: data.copy() }
+    let id = try r.uuid()
+    let name = try r.utf(MAX_NAME)
+    let has_password = try r.flag()
+    let persistent = try r.flag()
+    let hidden = try r.flag()
+    let kind = try r.short()
+    try done(r)
+    return GroupInfo { id: id, name: name, has_password: has_password, persistent: persistent, hidden: hidden, kind: kind }
+}
+
+// --- voice datagrams -----------------------------------------------------------------------------
+
+pub const TYPE_MIC: u8 = 0x1
+pub const TYPE_PLAYER_SOUND: u8 = 0x2
+pub const TYPE_GROUP_SOUND: u8 = 0x3
+pub const TYPE_LOCATION_SOUND: u8 = 0x4
+pub const TYPE_AUTHENTICATE: u8 = 0x5
+pub const TYPE_AUTHENTICATE_ACK: u8 = 0x6
+pub const TYPE_PING: u8 = 0x7
+pub const TYPE_KEEP_ALIVE: u8 = 0x8
+pub const TYPE_CONNECTION_CHECK: u8 = 0x9
+pub const TYPE_CONNECTION_CHECK_ACK: u8 = 0xA
+
+pub const FLAG_WHISPER: u8 = 1
+pub const FLAG_CATEGORY: u8 = 2
+
+/// What a client sends.
+pub enum ClientPacket {
+    /// Opus data, sequence number, whispering.
+    Mic(List<u8>, i64, bool)
+    Authenticate
+    Ping(Uuid, i64)
+    KeepAlive
+    ConnectionCheck(List<u8>)
+}
+
+/// Decodes what a client may send. Anything else, the older clients' longer authentication
+/// included where `legacy` says so, is refused.
+pub fn decode_client_packet(data: List<u8>, legacy: bool) -> ClientPacket ! String {
+    var r = Reader { data: data.copy() }
+    let kind = try r.byte()
+    if kind == TYPE_MIC {
+        let opus = try r.array(MAX_OPUS)
+        let seq = try r.long()
+        let whisper = try r.flag()
+        try done(r)
+        return ClientPacket.Mic(opus, seq, whisper)
+    }
+    if kind == TYPE_AUTHENTICATE {
+        if not legacy {
+            try done(r)
+        }
+        return ClientPacket.Authenticate
+    }
+    if kind == TYPE_PING {
+        let id = try r.uuid()
+        let ts = try r.long()
+        try done(r)
+        return ClientPacket.Ping(id, ts)
+    }
+    if kind == TYPE_KEEP_ALIVE {
+        try done(r)
+        return ClientPacket.KeepAlive
+    }
+    if kind == TYPE_CONNECTION_CHECK {
+        if legacy and r.left() == 0 {
+            return ClientPacket.ConnectionCheck([])
+        }
+        let nonce = try r.raw(NONCE_LEN)
+        try done(r)
+        return ClientPacket.ConnectionCheck(nonce)
+    }
+    fail "unknown packet type {kind}"
+}
+
+pub fn encode_client_packet(p: ClientPacket) -> List<u8> {
+    var w = Writer {}
+    match p {
+        ClientPacket.Mic(opus, seq, whisper) => {
+            w.byte(TYPE_MIC)
+            w.array(opus)
+            w.long(seq)
+            w.flag(whisper)
+        },
+        ClientPacket.Authenticate => w.byte(TYPE_AUTHENTICATE),
+        ClientPacket.Ping(id, ts) => {
+            w.byte(TYPE_PING)
+            w.uuid(id)
+            w.long(ts)
+        },
+        ClientPacket.KeepAlive => w.byte(TYPE_KEEP_ALIVE),
+        ClientPacket.ConnectionCheck(nonce) => {
+            w.byte(TYPE_CONNECTION_CHECK)
+            w.raw(nonce)
+        },
+    }
+    return w.out
+}
+
+/// What the three kinds of sound packet carry.
+pub struct Sound {
+    pub channel: Uuid
+    pub sender: Uuid
+    pub opus: List<u8>
+    pub seq: i64
+}
+
+pub fn encode_player_sound(s: Sound, distance: f32, whisper: bool) -> List<u8> {
+    var w = Writer {}
+    w.byte(TYPE_PLAYER_SOUND)
+    w.uuid(s.channel)
+    w.uuid(s.sender)
+    w.array(s.opus)
+    w.long(s.seq)
+    w.float(distance)
+    w.byte(if whisper { FLAG_WHISPER } else { 0 })
+    return w.out
+}
+
+pub fn encode_group_sound(s: Sound) -> List<u8> {
+    var w = Writer {}
+    w.byte(TYPE_GROUP_SOUND)
+    w.uuid(s.channel)
+    w.uuid(s.sender)
+    w.array(s.opus)
+    w.long(s.seq)
+    w.byte(0)
+    return w.out
+}
+
+pub fn encode_location_sound(s: Sound, x: f64, y: f64, z: f64, distance: f32) -> List<u8> {
+    var w = Writer {}
+    w.byte(TYPE_LOCATION_SOUND)
+    w.uuid(s.channel)
+    w.uuid(s.sender)
+    w.double(x)
+    w.double(y)
+    w.double(z)
+    w.array(s.opus)
+    w.long(s.seq)
+    w.float(distance)
+    w.byte(0)
+    return w.out
+}
+
+pub fn encode_authenticate_ack(nonce: List<u8>) -> List<u8> {
+    var w = Writer {}
+    w.byte(TYPE_AUTHENTICATE_ACK)
+    w.raw(nonce)
+    return w.out
+}
+
+pub fn encode_ping(id: Uuid, timestamp: i64) -> List<u8> {
+    var w = Writer {}
+    w.byte(TYPE_PING)
+    w.uuid(id)
+    w.long(timestamp)
+    return w.out
+}
+
+pub fn encode_keep_alive() -> List<u8> {
+    return [TYPE_KEEP_ALIVE]
+}
+
+pub fn encode_connection_check_ack() -> List<u8> {
+    return [TYPE_CONNECTION_CHECK_ACK]
+}
+
+// --- envelopes -----------------------------------------------------------------------------------
+
+/// A datagram from a client: the magic byte, the connection id and the encrypted bytes.
+pub fn open_client_envelope(data: List<u8>) -> (Uuid, List<u8>) ! String {
+    var r = Reader { data: data.copy() }
+    if (try r.byte()) != MAGIC {
+        fail "no magic byte"
+    }
+    let id = try r.uuid()
+    let sealed = try r.array(MAX_ENCRYPTED)
+    try done(r)
+    return (id, sealed)
+}
+
+pub fn client_envelope(connection: Uuid, sealed: List<u8>) -> List<u8> {
+    var w = Writer {}
+    w.byte(MAGIC)
+    w.uuid(connection)
+    w.array(sealed)
+    return w.out
+}
+
+pub fn server_envelope(sealed: List<u8>) -> List<u8> {
+    var w = Writer {}
+    w.byte(MAGIC)
+    w.array(sealed)
+    return w.out
+}
+
+pub fn open_server_envelope(data: List<u8>) -> List<u8> ! String {
+    var r = Reader { data: data.copy() }
+    if (try r.byte()) != MAGIC {
+        fail "no magic byte"
+    }
+    let sealed = try r.array(MAX_ENCRYPTED)
+    try done(r)
+    return sealed
+}

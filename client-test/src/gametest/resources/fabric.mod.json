@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "earshot-client-test",
+  "version": "1.0.0",
+  "name": "Earshot client test",
+  "environment": "client",
+  "entrypoints": {
+    "fabric-client-gametest": ["earshot.clienttest.VoiceTest"]
+  },
+  "depends": { "voicechat": "*" }
+}

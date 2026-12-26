@@ -1,0 +1,105 @@
+module server
+
+// Runs a Calcite server with the plugin in a folder of its own, on test ports.
+
+import std.env.{variable}
+import std.fs.{copy, exists, is_file, make_dir_all, read_text, remove_dir_all, write_text}
+import std.process.{Child, Command, Stdio}
+import std.thread.{sleep}
+
+pub const PORT: u16 = 25996
+pub const VOICE_PORT: u16 = 24454
+
+const PROPERTIES: str = "server-ip=127.0.0.1\nserver-port=25996\nonline-mode=false\nlevel-type=minecraft:flat\ngamemode=creative\nspawn-protection=0\nmax-players=100\nspawn-monsters=false\nmotd=Earshot test server\n"
+const CALCITE_PROPERTIES: str = "heartbeat=false\nprofile-upload=false\nauto-update=off\ncrash-guard=false\n"
+
+/// Builds run/earshot.calcite, so what's tested is what's in the working folder.
+pub fn build(root: String) ! String {
+    match Command.new("calx").args(["run", "--release", "tools/bundle.calx"]).dir(root.copy()).run() {
+        ok => {},
+        err(e) => fail "the plugin didn't build: {e}",
+    }
+}
+
+pub struct Server {
+    pub dir: String
+    pub child: Child
+}
+
+impl Server {
+    /// Starts a server in `dir` with a fresh world and the bundle `bundle`, `CALCITE` naming the
+    /// program, and waits until it says `ready`. With `hot_restart`, `restart` keeps players
+    /// connected. The test server accepts Minecraft's EULA,
+    /// which its owner has agreed to for disposable test servers.
+    pub fn start(root: String, dir: String, bundle: String, config: String = "", ready: str = "Voice chat is ready", hot_restart: bool = false) -> Server ! String {
+        let program = variable("CALCITE") ?? "{root}/run/server/calcite/calcite"
+        if not is_file(program.copy()) {
+            fail "there's no Calcite at {program}: run tools/setup.calx, or set CALCITE"
+        }
+        if exists(dir.copy()) {
+            if let err(e) = remove_dir_all(dir.copy()) {
+                fail "can't clear {dir}: {e}"
+            }
+        }
+        if let err(e) = make_dir_all("{dir}/plugins/earshot") {
+            fail "{e}"
+        }
+        if let err(e) = copy(bundle, "{dir}/plugins/earshot.calcite") {
+            fail "can't copy the bundle: {e}"
+        }
+        for (name, text) in [("eula.txt", "eula=true\n"), ("server.properties", PROPERTIES), ("calcite.properties", CALCITE_PROPERTIES)] {
+            let more = if name == "calcite.properties" { "hot-restart={hot_restart}\n" } else { String() }
+            if let err(e) = write_text("{dir}/{name}", "{text}{more}") {
+                fail "{e}"
+            }
+        }
+        if not config.is_empty() {
+            if let err(e) = write_text("{dir}/plugins/earshot/config.toml", config) {
+                fail "{e}"
+            }
+        }
+        let child = match Command.new(program).dir(dir.copy()).stdin(Stdio.Pipe).stdout(Stdio.File("{dir}/server.log")).stderr(Stdio.Stdout).spawn() {
+            ok(c) => c,
+            err(e) => fail "can't start Calcite: {e}",
+        }
+        let server = Server { dir: dir.copy(), child: child }
+        try server.wait_log(ready, 1, 60000)
+        return server
+    }
+
+    pub fn log(self) -> String {
+        match read_text("{self.dir}/server.log") {
+            ok(text) => return text ?? String(),
+            err(_) => return String(),
+        }
+    }
+
+    pub fn count(self, what: str) -> usize {
+        return self.log().split(what).len() - 1
+    }
+
+    /// Waits until the log has said `what` `times` times.
+    pub fn wait_log(self, what: str, times: usize, ms: i64) ! String {
+        var waited = 0i64
+        while self.count(what) < times {
+            if waited > ms {
+                let text = self.log()
+                fail "the server didn't say '{what}':\n{text}"
+            }
+            unsafe { sleep(50000000) }
+            waited += 50
+        }
+    }
+
+    /// Types a command in the server's console.
+    pub fn console(self, line: String) ! String {
+        if let err(e) = self.child.write_text("{line}\n") {
+            fail "can't reach the console: {e}"
+        }
+    }
+
+    pub fn stop(mut self) ! String {
+        if let err(_) = self.child.write_text(String("stop\n")) {}
+        _ = self.child.wait()
+    }
+}

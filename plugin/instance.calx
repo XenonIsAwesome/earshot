@@ -1,0 +1,643 @@
+module instance
+
+// The live instance: what stays in memory between calls. It listens for voice datagrams, keeps
+// the core told of the players, and carries out what the core asks.
+
+import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_LIVE, CALL_KIND_MESSAGE, Connection, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, GAME_MODE_SPECTATOR, LIFETIME_SESSION, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_START, LIVE_CALL_TICK_END, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LiveCtx, Player, World}
+import calcite.abi
+import calcite.kit.{CommandInput, IoResult, arg_player, arg_text, from_bytes, to_bytes, udp_messages}
+import clock.{Clock}
+import config.{Config, listen_address, property, read}
+import core.{Action, Caller, Core, Perms, Record}
+import groups.{Group}
+import messages.{Span}
+import routing.{Spot}
+import std.bytes.{put_u64_be, u64_le}
+import std.fs.{read_text}
+import std.nbt.{Tag}
+import std.uuid.{Uuid}
+import wire.{Reader}
+
+/// The channels of the messages the plugin sends itself from the network thread.
+pub const PAYLOAD_MESSAGE: u32 = 1
+pub const CAMERA_MESSAGE: u32 = 2
+pub const ANNOUNCED_MESSAGE: u32 = 3
+/// The number the voice socket's results come back with.
+const SOCKET_CALLBACK: u32 = 1
+/// Audio that waited longer than this is no longer worth hearing.
+const STALE_MS: i64 = 500
+
+pub fn create() -> dyn abi.LiveInstance {
+    return Instance { clock: Clock.new(), core: Core.new(Config {}) }
+}
+
+/// Marks a peer of the IPv6 socket.
+const IPV6_PEER: u64 = 0x8000000000000000u64
+
+struct Instance {
+    clock: Clock
+    core: Core
+    socket: u64 = 0
+    last_tick: i64 = 0
+    /// Player handles to their ids, and back.
+    ids: LinkedMap<u64, Uuid> = LinkedMap<u64, Uuid>()
+    handles: LinkedMap<Uuid, u64> = LinkedMap<Uuid, u64>()
+    connections: LinkedMap<Uuid, u64> = LinkedMap<Uuid, u64>()
+    /// Who's running the command of this call, whose replies go back as its answer.
+    replying: Uuid? = none
+    in_command: bool = false
+    /// Messages from the network thread, which wait for the next tick: Calcite lets their own
+    /// call see and say very little.
+    inbox: List<(u64, List<u8>)> = []
+    /// Where the voice socket listens, how often it has failed to, and when to try again.
+    address: String = String()
+    /// The IPv6 socket that goes with it where it's every address, and its handle.
+    address6: String? = none
+    socket6: u64 = 0
+    failures: i32 = 0
+    retry_at: i64? = none
+    failures6: i32 = 0
+    retry_at6: i64? = none
+}
+
+impl abi.LiveInstance for Instance {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 {
+                return 0
+            }
+        }
+        // A status below 0 counts as a fault, so what went wrong is logged instead.
+        if let err(e) = self.run(c, kind, target, input) {
+            log(c, LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}")
+        }
+        self.carry_out(c)
+        self.in_command = false
+        self.replying = none
+        return 0
+    }
+}
+
+impl Instance {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) ! AbiError {
+        if kind == CALL_KIND_LIVE {
+            let what = u32.wrap(target)
+            if what == LIVE_CALL_START {
+                try self.start(c)
+            } else if what == LIVE_CALL_TICK_END {
+                self.open_inbox(c)
+                self.tick(c)
+            } else if what == LIVE_CALL_PLAYER_JOIN {
+                try self.join(c, Player { raw: u64_le(input, 0) })
+            } else if what == LIVE_CALL_PLAYER_LEAVE {
+                self.leave(u64_le(input, 0))
+            }
+        } else if kind == CALL_KIND_ASYNC {
+            if target == u64(SOCKET_CALLBACK) {
+                try self.datagrams(c, AsyncOp { raw: u64_le(input, 0) })
+            }
+        } else if kind == CALL_KIND_MESSAGE {
+            self.inbox.push((target, input.copy()))
+        } else if kind == CALL_KIND_COMMAND {
+            self.command(c, input)
+        }
+    }
+
+    fn open_inbox(mut self, c: LiveCtx) {
+        let waiting = self.inbox.copy()
+        self.inbox.clear()
+        for (target, input) in waiting {
+            if target == u64(PAYLOAD_MESSAGE) {
+                self.payload(c, input)
+            } else if target == u64(CAMERA_MESSAGE) {
+                self.camera(c, input)
+            } else if target == u64(ANNOUNCED_MESSAGE) {
+                self.announced(c, input)
+            }
+        }
+    }
+
+    // --- starting --------------------------------------------------------------------------------
+
+    fn start(mut self, c: LiveCtx) ! AbiError {
+        let (config, warnings) = read(try c.config_read())
+        for warning in warnings {
+            log(c, LOG_LEVEL_WARN, "config.toml: {warning}")
+        }
+        self.core = Core.new(config)
+        self.ids.clear()
+        self.handles.clear()
+        self.connections.clear()
+        self.last_tick = self.clock.millis()
+        if not try c.server_online_mode() {
+            log(c, LOG_LEVEL_WARN, "The server is in offline mode: anyone can join under any name, and voice encryption doesn't make up for that.")
+        }
+        self.restore_groups(c)
+        let properties = match read_text(String("server.properties")) {
+            ok(text) => text ?? String(),
+            err(_) => String(),
+        }
+        let server_ip = property(properties.copy(), "server-ip") ?? String()
+        let server_port = i64.parse(property(properties, "server-port") ?? String("25565")) ?? 25565
+        let addresses = listen_address(self.core.config.copy(), server_ip, server_port)
+        let port = if self.core.config.port == -1 { server_port } else { self.core.config.port }
+        self.core.port = i32.wrap(port)
+        self.address = addresses[0].copy()
+        if addresses.len() > 1 {
+            self.address6 = some(addresses[1].copy())
+        }
+        self.retry_at = none
+        self.failures = 0
+        self.retry_at6 = none
+        self.failures6 = 0
+        self.listen(c)
+        self.listen6(c)
+    }
+
+    fn listen6(mut self, c: LiveCtx) {
+        let found = self.address6.copy()
+        let address = found else return
+        match c.async_udp_listen(address.copy(), SOCKET_CALLBACK) {
+            ok(op) => self.socket6 = op.raw,
+            err(e) => self.failed6(c, "{e.name()}"),
+        }
+    }
+
+    /// Asks for the voice socket. Whether it opened comes back as its first result.
+    fn listen(mut self, c: LiveCtx) {
+        let address = self.address.copy()
+        match c.async_udp_listen(address.copy(), SOCKET_CALLBACK) {
+            ok(op) => {
+                self.socket = op.raw
+                if self.failures == 0 {
+                    log(c, LOG_LEVEL_INFO, "Opening the voice socket on UDP {address}")
+                }
+            },
+            err(e) => {
+                if self.failures == 0 {
+                    log(c, LOG_LEVEL_ERROR, "Couldn't open the voice socket on UDP {address}: {e.name()}. Voice chat won't work. It can't open while record-inputs is on or a replay runs.")
+                }
+                self.failed()
+            },
+        }
+    }
+
+    /// Tries the socket again later, waiting longer each time, up to a minute.
+    fn failed(mut self) {
+        self.failures = (self.failures + 1).min(12)
+        self.retry_at = some(self.clock.millis() + i64(self.failures) * 5000)
+    }
+
+    /// The same for the IPv6 socket, which IPv4 players do without meanwhile. A machine without
+    /// IPv6 goes on failing, so only the first time is logged.
+    fn failed6(mut self, c: LiveCtx, why: String) {
+        self.socket6 = 0
+        if self.failures6 == 0 {
+            log(c, LOG_LEVEL_WARN, "No voice over IPv6: {why}. Players who connect over IPv4 aren't affected. Trying again now and then.")
+        }
+        self.failures6 = (self.failures6 + 1).min(12)
+        self.retry_at6 = some(self.clock.millis() + i64(self.failures6) * 5000)
+    }
+
+    fn restore_groups(mut self, c: LiveCtx) {
+        let bytes = match c.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("groups")) {
+            ok(b) => b,
+            err(_) => return,
+        }
+        let saved = match from_bytes(bytes) {
+            ok(t) => t,
+            err(_) => return,
+        }
+        let Tag.Compound(m) = saved else return
+        let found = m.find(String("groups")) else return
+        let Tag.List(list) = found else return
+        for one in list {
+            let Tag.Compound(g) = one else continue
+            let id = Uuid.parse(text_of(g, "id")) else continue
+            let password = if g.contains(String("password")) { some(text_of(g, "password")) } else { none }
+            self.core.restore_group(Group { id: id, name: text_of(g, "name"), password: password, kind: u16.wrap(number_of(g, "kind")), persistent: number_of(g, "persistent") != 0, hidden: number_of(g, "hidden") != 0 })
+        }
+    }
+
+    // --- players ---------------------------------------------------------------------------------
+
+    fn join(mut self, c: LiveCtx, player: Player) ! AbiError {
+        let uuid = try c.player_uuid(player)
+        let id = Uuid.new(uuid.most, uuid.least)
+        let name = try c.player_name(player)
+        self.ids.insert(player.raw, id)
+        self.handles.insert(id, player.raw)
+        let live = try c.live_player(player)
+        self.connections.insert(id, live.connection)
+        self.core.join(id, name, try permissions(c, player), self.clock.millis())
+        self.core.place(id, spot_of(live.world, live.x, live.y, live.z, live.eye_y), live.game_mode == GAME_MODE_SPECTATOR)
+        // What was saved of them before a reload.
+        let bytes = match c.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, String("session")) {
+            ok(b) => b,
+            err(_) => return,
+        }
+        let ok(tag) = from_bytes(bytes) else return
+        if let Tag.Compound(m) = tag {
+            var group: Uuid? = none
+            if m.contains(String("group")) {
+                group = Uuid.parse(text_of(m, "group"))
+            }
+            var camera: Uuid? = none
+            if m.contains(String("camera")) {
+                camera = Uuid.parse(text_of(m, "camera"))
+            }
+            self.core.restore(id, Record { compat: i32.wrap(number_of(m, "compat")), muted: number_of(m, "muted") != 0, disabled: number_of(m, "disabled") != 0, group: group, camera: camera })
+            if self.core.available {
+                self.core.resume()
+            }
+        }
+    }
+
+    fn leave(mut self, handle: u64) {
+        let id = self.ids.get(handle) else return
+        self.core.leave(id)
+        _ = self.ids.remove(handle)
+        _ = self.handles.remove(id)
+        _ = self.connections.remove(id)
+    }
+
+    fn tick(mut self, c: LiveCtx) {
+        let now = self.clock.millis()
+        self.last_tick = now
+        if let at = self.retry_at {
+            if now >= at {
+                self.retry_at = none
+                self.listen(c)
+            }
+        }
+        if let at = self.retry_at6 {
+            if now >= at {
+                self.retry_at6 = none
+                self.listen6(c)
+            }
+        }
+        let check = self.core.wants_permissions(now)
+        for id in self.core.players() {
+            let handle = self.handles.get(id) else continue
+            let live = match c.live_player(Player { raw: handle }) {
+                ok(v) => v,
+                err(_) => continue,
+            }
+            self.connections.insert(id, live.connection)
+            self.core.place(id, spot_of(live.world, live.x, live.y, live.z, live.eye_y), live.game_mode == GAME_MODE_SPECTATOR)
+            if check {
+                if let ok(perms) = permissions(c, Player { raw: handle }) {
+                    self.core.permissions(id, perms)
+                }
+            }
+        }
+        self.core.tick(now)
+    }
+
+    // --- the network -----------------------------------------------------------------------------
+
+    fn datagrams(mut self, c: LiveCtx, op: AsyncOp) ! AbiError {
+        let six = op.raw == self.socket6
+        let result = match IoResult.read(try c.async_result(op)) {
+            ok(r) => r,
+            err(e) => {
+                log(c, LOG_LEVEL_ERROR, "voice socket: {e}")
+                return
+            },
+        }
+        if not result.ok {
+            if six {
+                self.failed6(c, result.error)
+                return
+            }
+            self.core.available = false
+            if self.failures == 0 {
+                log(c, LOG_LEVEL_ERROR, "The voice socket failed, so voice chat doesn't work: {result.error}. Most often the UDP port is taken by another program or server; set another port in plugins/earshot/config.toml. Trying again now and then.")
+            }
+            self.failed()
+            return
+        }
+        if six and self.failures6 > 0 {
+            self.failures6 = 0
+            log(c, LOG_LEVEL_INFO, "Voice chat over IPv6 is ready on UDP port {self.core.port}")
+        }
+        if not six and not self.core.available {
+            self.core.available = true
+            self.failures = 0
+            log(c, LOG_LEVEL_INFO, "Voice chat is ready on UDP port {self.core.port}")
+            self.core.resume()
+        }
+        let now = self.clock.millis()
+        let stale = now - self.last_tick > STALE_MS
+        for message in try udp_messages(result.data) {
+            // Which socket a peer is behind goes with its number, which Calcite never gives twice.
+            let peer = if six { message.peer | IPV6_PEER } else { message.peer }
+            self.core.datagram(peer, message.data, stale, now)
+        }
+    }
+
+    /// The id of the player a message from the network thread is about.
+    fn sender(mut self, c: LiveCtx, handle: u64) -> Uuid? {
+        if not self.ids.contains(handle) {
+            if let err(_) = self.join(c, Player { raw: handle }) {
+                return none
+            }
+        }
+        return self.ids.get(handle)
+    }
+
+    fn payload(mut self, c: LiveCtx, input: List<u8>) {
+        var r = Reader { data: input.copy() }
+        let number = match r.long() {
+            ok(n) => n,
+            err(_) => return,
+        }
+        let handle = u64.wrap(number)
+        let channel = match r.utf(256) {
+            ok(s) => s,
+            err(_) => return,
+        }
+        let data = input[r.at..].copy()
+        let id = self.sender(c, handle) else return
+        self.core.payload(id, channel, data, self.clock.millis())
+    }
+
+    fn announced(mut self, c: LiveCtx, input: List<u8>) {
+        var r = Reader { data: input.copy() }
+        let raw = match r.long() {
+            ok(n) => n,
+            err(_) => return,
+        }
+        let id = self.sender(c, u64.wrap(raw)) else return
+        self.core.announced(id)
+    }
+
+    fn camera(mut self, c: LiveCtx, input: List<u8>) {
+        var r = Reader { data: input.copy() }
+        let raw = match r.long() {
+            ok(n) => n,
+            err(_) => return,
+        }
+        let handle = u64.wrap(raw)
+        let number = match r.varint() {
+            ok(n) => i32.wrap(n),
+            err(_) => return,
+        }
+        let id = self.sender(c, handle) else return
+        var watched: Uuid? = none
+        if let ok(viewer) = c.live_player(Player { raw: handle }) {
+            if let ok(entity) = c.live_entity_numbered(World { raw: viewer.world }, number) {
+                if let ok(seen) = c.live_entity(entity) {
+                    let other = Uuid.new(seen.uuid_most, seen.uuid_least)
+                    if self.core.is_online(other) {
+                        watched = some(other)
+                    }
+                }
+            }
+        }
+        self.core.watch(id, watched)
+    }
+
+    // --- commands --------------------------------------------------------------------------------
+
+    fn command(mut self, c: LiveCtx, input: List<u8>) {
+        let cmd = match CommandInput.read(input.copy()) {
+            ok(v) => v,
+            err(e) => {
+                log(c, LOG_LEVEL_ERROR, "command: {e}")
+                return
+            },
+        }
+        if let asked = cmd.suggest {
+            let (_, partial) = asked
+            var options = List<String>()
+            for name in self.core.suggestions() {
+                if name.to_lower_root().starts_with(partial.to_lower_root()) {
+                    options.push(name.copy())
+                }
+            }
+            var items = List<Tag>()
+            for option in options {
+                items.push(Tag.String(option.copy()))
+            }
+            _ = abi.invocation_output(c.token, to_bytes(Tag.List(items)))
+            return
+        }
+        var caller = Caller { id: none, name: String("Server"), admin: true }
+        if let player = cmd.sender.player() {
+            let id = self.sender(c, player.raw) else return
+            var admin = false
+            if let ok(may) = c.permission_check(player, String("voicechat.admin")) {
+                admin = may
+            }
+            var name = String("?")
+            if let ok(found) = c.player_name(player) {
+                name = found
+            }
+            caller = Caller { id: some(id), name: name, admin: admin }
+        }
+        self.in_command = true
+        self.replying = caller.id
+        let word = if cmd.path.len() > 1 { cmd.path[1].copy() } else { String("help") }
+        if word == "help" {
+            self.core.help(caller)
+        } else if word == "test" or word == "invite" {
+            let target = match arg_player(cmd.copy(), "player") {
+                ok(v) => v,
+                err(_) => none,
+            }
+            let found = target else {
+                if let err(_) = c.command_reply(chat([Span { text: String("Name a player.") }].to_list(), true), true) {}
+                return
+            }
+            let other = self.sender(c, found.raw) else return
+            if word == "test" {
+                self.core.test(caller, other, self.clock.millis())
+            } else {
+                self.core.invite(caller, other)
+            }
+        } else if word == "join" {
+            let group = match arg_text(cmd.copy(), "group") {
+                ok(v) => v ?? String(),
+                err(_) => String(),
+            }
+            let password = match arg_text(cmd, "password") {
+                ok(v) => v,
+                err(_) => none,
+            }
+            self.core.join_command(caller, group, password)
+        } else if word == "leave" {
+            self.core.leave_command(caller)
+        }
+    }
+
+    // --- what the core asks ----------------------------------------------------------------------
+
+    fn connection(self, id: Uuid) -> Connection? {
+        let raw = self.connections.get(id) else return none
+        return some(Connection { raw: raw })
+    }
+
+    fn player(self, id: Uuid) -> Player? {
+        let raw = self.handles.get(id) else return none
+        return some(Player { raw: raw })
+    }
+
+    fn carry_out(mut self, c: LiveCtx) {
+        for action in self.core.take() {
+            if let err(e) = self.act(c, action) {
+                log(c, LOG_LEVEL_WARN, "{e.name()}")
+            }
+        }
+    }
+
+    fn act(self, c: LiveCtx, action: Action) ! AbiError {
+        match action {
+            Action.Datagram(peer, data) => {
+                let six = peer & IPV6_PEER != 0
+                var out = List<u8>()
+                put_u64_be(mut out, peer & ~IPV6_PEER)
+                out.extend(data.copy())
+                try c.async_send(AsyncOp { raw: if six { self.socket6 } else { self.socket } }, out)
+            },
+            Action.Payload(id, channel, data) => {
+                if let connection = self.connection(id) {
+                    try c.custom_payload_send(connection, channel.copy(), data.copy())
+                }
+            },
+            Action.Chat(id, spans, overlay) => {
+                if let player = self.player(id) {
+                    try c.player_send(player, chat(spans.copy(), false), overlay)
+                }
+            },
+            Action.Report(to, spans, failure) => {
+                if self.in_command and to == self.replying {
+                    try c.command_reply(chat(spans.copy(), failure), failure)
+                } else if let id = to {
+                    if let player = self.player(id) {
+                        try c.player_send(player, chat(spans.copy(), failure), false)
+                    }
+                } else {
+                    var text = String()
+                    for span in spans {
+                        text.push_str(span.text)
+                    }
+                    try c.log(LOG_LEVEL_INFO, text)
+                }
+            },
+            Action.Kick(id, reason) => {
+                if let connection = self.connection(id) {
+                    try c.connection_disconnect(connection, chat([Span { text: reason.copy() }].to_list(), false))
+                }
+            },
+            Action.Warn(text) => try c.log(LOG_LEVEL_WARN, text.copy()),
+            Action.Info(text) => try c.log(LOG_LEVEL_INFO, text.copy()),
+            Action.Persist(id) => {
+                let handle = self.handles.get(id) else return
+                let record = self.core.record(id) else return
+                var m = LinkedMap<String, Tag>()
+                m.insert(String("compat"), Tag.Int(record.compat))
+                m.insert(String("muted"), Tag.Byte(if record.muted { 1 } else { 0 }))
+                m.insert(String("disabled"), Tag.Byte(if record.disabled { 1 } else { 0 }))
+                if let group = record.group {
+                    m.insert(String("group"), Tag.String("{group}"))
+                }
+                if let camera = record.camera {
+                    m.insert(String("camera"), Tag.String("{camera}"))
+                }
+                try c.data_write(DATA_OWNER_PLAYER, handle, LIFETIME_SESSION, String("session"), to_bytes(Tag.Compound(m)))
+            },
+            Action.PersistGroups => {
+                var list = List<Tag>()
+                for group in self.core.all_groups() {
+                    var g = LinkedMap<String, Tag>()
+                    g.insert(String("id"), Tag.String("{group.id}"))
+                    g.insert(String("name"), Tag.String(group.name.copy()))
+                    if let password = group.password {
+                        g.insert(String("password"), Tag.String(password.copy()))
+                    }
+                    g.insert(String("kind"), Tag.Int(i32(group.kind)))
+                    g.insert(String("persistent"), Tag.Byte(if group.persistent { 1 } else { 0 }))
+                    g.insert(String("hidden"), Tag.Byte(if group.hidden { 1 } else { 0 }))
+                    list.push(Tag.Compound(g))
+                }
+                var m = LinkedMap<String, Tag>()
+                m.insert(String("groups"), Tag.List(list))
+                try c.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("groups"), to_bytes(Tag.Compound(m)))
+            },
+        }
+    }
+}
+
+fn permissions(c: LiveCtx, player: Player) -> Perms ! AbiError {
+    return Perms {
+        speak: try c.permission_check(player, String("voicechat.speak")),
+        listen: try c.permission_check(player, String("voicechat.listen")),
+        groups: try c.permission_check(player, String("voicechat.groups")),
+    }
+}
+
+fn spot_of(world: u64, x: f64, y: f64, z: f64, eye_y: f64) -> Spot {
+    return Spot { world: world, x: x, y: y, z: z, eye_y: eye_y }
+}
+
+fn text_of(m: LinkedMap<String, Tag>, key: str) -> String {
+    if let v = m.find(String(key)) {
+        if let Tag.String(s) = v {
+            return s.copy()
+        }
+    }
+    return String()
+}
+
+fn number_of(m: LinkedMap<String, Tag>, key: str) -> i64 {
+    if let v = m.find(String(key)) {
+        match v {
+            Tag.Int(n) => return i64(n),
+            Tag.Byte(n) => return i64(n),
+            Tag.Short(n) => return i64(n),
+            Tag.Long(n) => return n,
+            _ => {},
+        }
+    }
+    return 0
+}
+
+/// A chat component, in the form the server's calls take.
+fn chat(spans: List<Span>, failure: bool) -> List<u8> {
+    var parts = List<Tag>()
+    for span in spans {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("text"), Tag.String(span.text.copy()))
+        if not span.color.is_empty() {
+            m.insert(String("color"), Tag.String(span.color.copy()))
+        } else if failure {
+            m.insert(String("color"), Tag.String(String("red")))
+        }
+        if not span.run.is_empty() {
+            var click = LinkedMap<String, Tag>()
+            click.insert(String("action"), Tag.String(String("run_command")))
+            click.insert(String("command"), Tag.String(span.run.copy()))
+            m.insert(String("click_event"), Tag.Compound(click))
+        }
+        if not span.hover.is_empty() {
+            var hover = LinkedMap<String, Tag>()
+            hover.insert(String("action"), Tag.String(String("show_text")))
+            hover.insert(String("value"), Tag.String(span.hover.copy()))
+            m.insert(String("hover_event"), Tag.Compound(hover))
+        }
+        parts.push(Tag.Compound(m))
+    }
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("text"), Tag.String(String()))
+    root.insert(String("extra"), Tag.List(parts))
+    return to_bytes(Tag.Compound(root))
+}
+
+/// Writes to the server's log; one that can't be written is dropped.
+fn log(c: LiveCtx, level: u32, message: String) {
+    if let err(_) = c.log(level, message) {}
+}

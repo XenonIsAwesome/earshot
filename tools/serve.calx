@@ -1,0 +1,22 @@
+// Builds the plugin and starts a server with it in run/server, to try it with a real client.
+//
+//   calx run --release tools/serve.calx
+//
+// The first start stops at Minecraft's EULA: read it, set eula=true in run/server/eula.txt, and
+// run this again. CALCITE names another server program.
+
+import std.env.{os, variable}
+import std.fs.{absolute, copy, is_file, make_dir_all}
+import std.process.{Command}
+
+fn main() ! Error {
+    let root = try absolute(".")
+    if not is_file("{root}/plugin/plugin.toml") {
+        fail "run this from the repo's folder"
+    }
+    try Command.new("calx").args(["run", "--release", "tools/bundle.calx"]).dir(root.copy()).run()
+    let server = variable("CALCITE") ?? "{root}/run/server/calcite/calcite{if os() == "windows" { ".exe" } else { "" }}"
+    try make_dir_all("{root}/run/server/plugins")
+    try copy("{root}/run/earshot.calcite", "{root}/run/server/plugins/earshot.calcite")
+    try Command.new(server).dir("{root}/run/server").run()
+}

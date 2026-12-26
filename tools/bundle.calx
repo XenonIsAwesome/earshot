@@ -1,0 +1,47 @@
+// Builds the plugin and puts it in run/earshot.calcite, the one file a server's plugins folder or
+// the plugin store takes.
+//
+//   calx run --release tools/bundle.calx
+//
+// CALCITE names another server program than the one tools/setup.calx got, which does the packing.
+
+import std.env.{native_arch, os, variable}
+import std.fs.{absolute, copy, exists, is_file, make_dir_all, remove_dir_all, remove_file, rename}
+import std.process.{Command}
+
+fn main() ! Error {
+    let root = try absolute(".")
+    if not is_file("{root}/plugin/plugin.toml") {
+        fail "run this from the repo's folder"
+    }
+    let windows = os() == "windows"
+    let server = variable("CALCITE") ?? "{root}/run/server/calcite/calcite{if windows { ".exe" } else { "" }}"
+    if not is_file(server.copy()) {
+        fail "there's no server in run/, run tools/setup.calx first"
+    }
+    // Native, as WebAssembly has no std.crypto and no secure randomness (docs/decisions.md).
+    let machine = if native_arch() == "aarch64" { "arm64" } else { "x64" }
+    let library = if windows { "dll" } else if os() == "macos" { "dylib" } else { "so" }
+    let out = "{root}/run/build"
+    try make_dir_all(out.copy())
+    try Command.new("calx").args(["build", "--plugin", "--release", "earshot.calx", "-o", "{out}/earshot.{library}"]).dir("{root}/plugin").run()
+
+    let folder = "{out}/earshot"
+    if exists(folder.copy()) {
+        try remove_dir_all(folder.copy())
+    }
+    try make_dir_all("{folder}/native")
+    try make_dir_all("{folder}/assets")
+    try copy("{root}/plugin/plugin.toml", "{folder}/plugin.toml")
+    try copy("{out}/earshot.{library}", "{folder}/native/{os()}-{machine}.{library}")
+    try copy("{root}/plugin/assets/description.md", "{folder}/assets/description.md")
+    try copy("{root}/plugin/assets/icon.png", "{folder}/assets/icon.png")
+    try copy("{root}/LICENSE", "{folder}/assets/LICENSE")
+    try Command.new(server).args(["--pack-plugin", folder.copy()]).dir(out.copy()).run()
+    let bundle = "{root}/run/earshot.calcite"
+    if exists(bundle.copy()) {
+        try remove_file(bundle.copy())
+    }
+    try rename("{folder}.calcite", bundle)
+    println("run/earshot.calcite")
+}

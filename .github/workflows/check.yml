@@ -1,0 +1,86 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Calx
+        run: |
+          curl -fsSL https://calxlang.com/install.sh | CALX_CHANNEL=nightly sh
+          echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
+      - name: Get the newest Calcite and its plugin SDK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: calx run --release tools/setup.calx
+      - name: Unit tests
+        working-directory: plugin
+        run: calx test tests.calx
+      - name: Integration tests
+        run: calx run --release tests/integration.calx
+
+  # Two real clients with the Simple Voice Chat mod against the server. The game and the mod are
+  # downloaded from their official sources during the run, and nothing here caches or uploads them.
+  real-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The release for Minecraft 26.4.1, which needs backwards_compatibility.
+          - name: "mod 2.6.28 (Modrinth release)"
+            commit: ""
+          # 2.7 has no release yet, so it's built from the mod's source at a fixed commit.
+          - name: "mod 2.7.0-pre3 (built from source)"
+            commit: 91050dd4bbed457e969f67cfb4535967a75067cc
+    name: real client, ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Install a virtual display and virtual audio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb pulseaudio pulseaudio-utils sox libgl1-mesa-dri libegl1
+      - name: Install Calx
+        run: |
+          curl -fsSL https://calxlang.com/install.sh | CALX_CHANNEL=nightly sh
+          echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
+      - name: Get the newest Calcite and its plugin SDK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: calx run --release tools/setup.calx
+      - name: Build the mod from its source
+        if: matrix.commit != ''
+        run: |
+          git init -q "$RUNNER_TEMP/svc"
+          cd "$RUNNER_TEMP/svc"
+          git fetch -q --depth 1 https://github.com/henkelmax/simple-voice-chat.git ${{ matrix.commit }}
+          git checkout -q FETCH_HEAD
+          # Its build fetches scripts and libraries from hosts that are sometimes briefly down.
+          # The waits double, up to 15 minutes in all. Each try keeps what the last one fetched.
+          for wait in 60 120 240 480 none; do
+            ./gradlew --no-daemon :fabric:build -x test && break
+            [ $wait != none ] || exit 1
+            sleep $wait
+          done
+      - name: Real-client test
+        run: |
+          if [ -n "${{ matrix.commit }}" ]; then
+            jar=$(ls "$RUNNER_TEMP"/svc/fabric/build/libs/voicechat-fabric-2.7*.jar | grep -v sources | head -n 1)
+            client-test/run.sh --compat-off --svc-jar "$jar"
+          else
+            client-test/run.sh
+          fi

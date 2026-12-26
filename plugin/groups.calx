@@ -1,0 +1,96 @@
+module groups
+
+// The voice groups: their names and passwords, and which may stay.
+
+import proto.{GROUP_ISOLATED, GroupInfo, MAX_NAME, MAX_PASSWORD}
+import std.uuid.{Uuid}
+import wire.{utf16_len}
+
+pub struct Group {
+    pub id: Uuid
+    pub name: String
+    pub password: String? = none
+    pub kind: u16 = 0
+    pub persistent: bool = false
+    pub hidden: bool = false
+}
+
+impl Group {
+    pub fn info(self) -> GroupInfo {
+        return GroupInfo { id: self.id, name: self.name.copy(), has_password: self.password != none, persistent: self.persistent, hidden: self.hidden, kind: self.kind }
+    }
+}
+
+/// Control, format and private-use characters: Unicode's category C, without the unassigned ones.
+pub fn is_other(c: u32) -> bool {
+    return c < 0x20 or (c >= 0x7F and c < 0xA0) or c == 0xAD or
+        (c >= 0x600 and c <= 0x605) or c == 0x61C or c == 0x6DD or c == 0x70F or c == 0x890 or c == 0x891 or c == 0x8E2 or
+        c == 0x180E or (c >= 0x200B and c <= 0x200F) or (c >= 0x202A and c <= 0x202E) or
+        (c >= 0x2060 and c <= 0x2064) or (c >= 0x2066 and c <= 0x206F) or
+        (c >= 0xD800 and c <= 0xF8FF) or (c >= 0xFDD0 and c <= 0xFDEF) or c == 0xFEFF or
+        (c >= 0xFFF9 and c <= 0xFFFB) or (c & 0xFFFE) == 0xFFFE or
+        c == 0x110BD or c == 0x110CD or (c >= 0x13430 and c <= 0x1343F) or (c >= 0x1BCA0 and c <= 0x1BCA3) or
+        (c >= 0x1D173 and c <= 0x1D17A) or (c >= 0xE0000 and c <= 0xE007F) or c >= 0xF0000
+}
+
+/// The code points of a string.
+pub fn points(s: String) -> List<u32> {
+    let b = s.to_bytes()
+    var out = List<u32>()
+    var i = 0usize
+    while i < b.len() {
+        let first = u32(b[i])
+        var more = 0usize
+        var c = first
+        if first >= 0xF0 {
+            more = 3
+            c = first & 7
+        } else if first >= 0xE0 {
+            more = 2
+            c = first & 15
+        } else if first >= 0xC0 {
+            more = 1
+            c = first & 31
+        }
+        i += 1
+        for _ in 0usize..more {
+            if i < b.len() {
+                c = (c << 6) | u32(b[i] & 63)
+                i += 1
+            }
+        }
+        out.push(c)
+    }
+    return out
+}
+
+fn plain(s: String, most: usize) -> bool {
+    let all = points(s)
+    if all.is_empty() or utf16_len(s) > most {
+        return false
+    }
+    for c in all {
+        if is_other(c) {
+            return false
+        }
+    }
+    return true
+}
+
+/// 1 to 24 characters, none of them a control, and the first not a space.
+pub fn valid_name(name: String) -> bool {
+    if not plain(name, MAX_NAME) {
+        return false
+    }
+    let first = points(name)[0]
+    return not (first == 32 or (first >= 9 and first <= 13))
+}
+
+pub fn valid_password(password: String) -> bool {
+    return plain(password, MAX_PASSWORD)
+}
+
+/// Whether a type is one a client knows; others count as normal.
+pub fn kind_of(value: u16) -> u16 {
+    return if value > GROUP_ISOLATED { 0 } else { value }
+}
