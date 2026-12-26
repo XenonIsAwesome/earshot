@@ -83,7 +83,8 @@ broadcast_range = -1.0
 # Whether the server answers voice chat server list pings.
 allow_pings = true
 
-# Whether clients of Simple Voice Chat 2.5 and 2.6 may connect.
+# Whether clients of Simple Voice Chat 2.5 and 2.6 may connect. Turn this on if your players
+# use 2.6, such as the 2.6.28 release for Minecraft 26.4.1.
 backwards_compatibility = false
 
 # Messages shown to players. {version} in incompatible_message is the compatibility version needed.

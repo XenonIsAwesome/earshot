@@ -346,7 +346,11 @@ impl Core {
         if version != COMPAT_VERSION and not (legacy and self.config.backwards_compatibility) {
             let text = self.config.incompatible_message.replace("\{version\}", "{COMPAT_VERSION}")
             self.out.push(Action.Chat(id, plain(text), false))
-            self.warn_about(id, "incompatible voice chat version {version}", now)
+            var hint = String()
+            if legacy {
+                hint = String("; set backwards_compatibility = true in plugins/earshot/config.toml to let it in")
+            }
+            self.warn_about(id, "incompatible voice chat version {version}{hint}", now)
             return
         }
         if self.sessions[id].secret != none {
