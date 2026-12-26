@@ -157,6 +157,8 @@ calx run --release tests/load.calx
 - The addon API and the relay (proxy) process aren't provided. Nothing is known to prevent the
   mod's proxy plugins from working, but it isn't tested.
 - Command and system messages are Earshot's own English text.
+- Group names and passwords refuse control, format and private-use characters, but not code points
+  Unicode hasn't assigned yet.
 - The mod's server drops microphone audio older than 500 ms. Calcite's datagrams carry no arrival
   time, so Earshot instead drops audio that arrives after a tick has taken over 500 ms.
 - The reply with a new player's secret waits for their client to announce its channels, for at
