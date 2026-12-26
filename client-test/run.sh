@@ -95,12 +95,21 @@ for role in A B; do
 done
 
 status=0
+failed=()
 for i in 0 1; do
-    wait "${clients[$i]}" || status=1
+    wait "${clients[$i]}" || { status=1; failed[$i]=1; }
 done
+i=0
 for role in A B; do
     echo "--- client $role"
     grep -E "earshot-test|Voice|voicechat|ERROR|Exception|BUILD" "$work/$role/client.log" | tail -60 || true
+    # A client that dies may say why in lines the filter above drops, or only in the JVM's report.
+    if [ -n "${failed[$i]:-}" ]; then
+        echo "--- client $role, the end of its whole log"
+        tail -80 "$work/$role/client.log"
+        find "$work/$role" -name 'hs_err_pid*.log' -exec head -60 {} \;
+    fi
+    i=$((i + 1))
 done
 echo "--- server"
 grep -E "earshot|Player[AB]" "$work/server/server.log" || true
