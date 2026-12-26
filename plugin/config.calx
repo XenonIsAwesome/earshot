@@ -266,19 +266,21 @@ fn loopback(ip: String) -> bool {
 }
 
 /// Where to listen, as the server's UDP listener takes it, out of the settings and what
-/// server.properties says. Every address is `[::]`, which takes IPv4 too, as the game's port does.
-pub fn listen_address(c: Config, server_ip: String, server_port: i64) -> String {
+/// server.properties says. Every address is two listeners, IPv4's first: an IPv6 one takes no
+/// IPv4 players.
+pub fn listen_address(c: Config, server_ip: String, server_port: i64) -> List<String> {
     let port = if c.port == -1 { server_port } else { c.port }
     var ip = c.bind_address.copy()
     if ip.is_empty() {
-        ip = if server_ip.is_empty() or loopback(server_ip) or not is_ip(server_ip) { String("::") } else { server_ip.copy() }
-    } else if ip == "*" {
-        ip = String("::")
+        ip = if server_ip.is_empty() or loopback(server_ip) or not is_ip(server_ip) { String("*") } else { server_ip.copy() }
+    }
+    if ip == "*" or ip == "::" {
+        return ["0.0.0.0:{port}", "[::]:{port}"].to_list()
     }
     if ip.contains(":") {
-        return "[{ip}]:{port}"
+        return ["[{ip}]:{port}"].to_list()
     }
-    return "{ip}:{port}"
+    return ["{ip}:{port}"].to_list()
 }
 
 /// `key`'s value in the text of a server.properties file.

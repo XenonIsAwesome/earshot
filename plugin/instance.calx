@@ -31,6 +31,9 @@ pub fn create() -> dyn abi.LiveInstance {
     return Instance { clock: Clock.new(), core: Core.new(Config {}) }
 }
 
+/// Marks a peer of the IPv6 socket.
+const IPV6_PEER: u64 = 0x8000000000000000u64
+
 struct Instance {
     clock: Clock
     core: Core
@@ -48,8 +51,9 @@ struct Instance {
     inbox: List<(u64, List<u8>)> = []
     /// Where the voice socket listens, how often it has failed to, and when to try again.
     address: String = String()
-    /// The one being tried: the same, or every IPv4 address where `[::]` can't be opened.
-    trying: String = String()
+    /// The IPv6 socket that goes with it where it's every address, and its handle.
+    address6: String? = none
+    socket6: u64 = 0
     failures: i32 = 0
     retry_at: i64? = none
 }
@@ -136,19 +140,31 @@ impl Instance {
         }
         let server_ip = property(properties.copy(), "server-ip") ?? String()
         let server_port = i64.parse(property(properties, "server-port") ?? String("25565")) ?? 25565
-        let address = listen_address(self.core.config.copy(), server_ip, server_port)
+        let addresses = listen_address(self.core.config.copy(), server_ip, server_port)
         let port = if self.core.config.port == -1 { server_port } else { self.core.config.port }
         self.core.port = i32.wrap(port)
-        self.trying = address.copy()
-        self.address = address
+        self.address = addresses[0].copy()
+        if addresses.len() > 1 {
+            self.address6 = some(addresses[1].copy())
+        }
         self.retry_at = none
         self.failures = 0
         self.listen(c)
+        self.listen6(c)
+    }
+
+    fn listen6(mut self, c: LiveCtx) {
+        let found = self.address6.copy()
+        let address = found else return
+        match c.async_udp_listen(address.copy(), SOCKET_CALLBACK) {
+            ok(op) => self.socket6 = op.raw,
+            err(e) => log(c, LOG_LEVEL_WARN, "Couldn't open the voice socket on UDP {address}: {e.name()}. Players who connect over IPv6 won't have voice."),
+        }
     }
 
     /// Asks for the voice socket. Whether it opened comes back as its first result.
     fn listen(mut self, c: LiveCtx) {
-        let address = self.trying.copy()
+        let address = self.address.copy()
         match c.async_udp_listen(address.copy(), SOCKET_CALLBACK) {
             ok(op) => {
                 self.socket = op.raw
@@ -263,6 +279,7 @@ impl Instance {
     // --- the network -----------------------------------------------------------------------------
 
     fn datagrams(mut self, c: LiveCtx, op: AsyncOp) ! AbiError {
+        let six = op.raw == self.socket6
         let result = match IoResult.read(try c.async_result(op)) {
             ok(r) => r,
             err(e) => {
@@ -271,13 +288,12 @@ impl Instance {
             },
         }
         if not result.ok {
-            if not self.core.available and self.trying.starts_with("[::]:") {
-                // A machine without IPv6 has no `[::]`.
-                self.trying = "0.0.0.0:{self.core.port}"
-                self.listen(c)
+            if six {
+                // A machine without IPv6 has no `[::]`, and IPv4 does without it.
+                self.socket6 = 0
+                log(c, LOG_LEVEL_WARN, "No voice over IPv6: {result.error}. Players who connect over IPv4 aren't affected.")
                 return
             }
-            self.trying = self.address.copy()
             self.core.available = false
             if self.failures == 0 {
                 log(c, LOG_LEVEL_ERROR, "The voice socket failed, so voice chat doesn't work: {result.error}. Most often the UDP port is taken by another program or server; set another port in plugins/earshot/config.toml. Trying again now and then.")
@@ -285,17 +301,18 @@ impl Instance {
             self.failed()
             return
         }
-        if not self.core.available {
+        if not six and not self.core.available {
             self.core.available = true
             self.failures = 0
-            let only = if self.trying == self.address { "" } else { " (IPv4 only, as [::] couldn't be opened)" }
-            log(c, LOG_LEVEL_INFO, "Voice chat is ready on UDP port {self.core.port}{only}")
+            log(c, LOG_LEVEL_INFO, "Voice chat is ready on UDP port {self.core.port}")
             self.core.resume()
         }
         let now = self.clock.millis()
         let stale = now - self.last_tick > STALE_MS
         for message in try udp_messages(result.data) {
-            self.core.datagram(message.peer, message.data, stale, now)
+            // Which socket a peer is behind goes with its number, which Calcite never gives twice.
+            let peer = if six { message.peer | IPV6_PEER } else { message.peer }
+            self.core.datagram(peer, message.data, stale, now)
         }
     }
 
@@ -457,10 +474,11 @@ impl Instance {
     fn act(self, c: LiveCtx, action: Action) ! AbiError {
         match action {
             Action.Datagram(peer, data) => {
+                let six = peer & IPV6_PEER != 0
                 var out = List<u8>()
-                put_u64_be(mut out, peer)
+                put_u64_be(mut out, peer & ~IPV6_PEER)
                 out.extend(data.copy())
-                try c.async_send(AsyncOp { raw: self.socket }, out)
+                try c.async_send(AsyncOp { raw: if six { self.socket6 } else { self.socket } }, out)
             },
             Action.Payload(id, channel, data) => {
                 if let connection = self.connection(id) {
