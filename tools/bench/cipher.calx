@@ -1,0 +1,22 @@
+// What sealing audio costs in Calx code, the same on every target: the plugin's own AES, over a
+// packet the size of one voice frame. WebAssembly has no std.crypto, so a WASM build would have to
+// seal with code like this.
+
+import earshot.aes.{Aes128}
+import std.time.{Instant}
+
+const ROUNDS: u64 = 20000
+
+fn main() ! String {
+    let key: List<u8> = [7; 16]
+    let iv: List<u8> = [3; 16]
+    let frame: List<u8> = [9; 160]
+    let cipher = try Aes128.new(key)
+    let start = unsafe { Instant.now() }
+    var sum = 0u64
+    for _ in 0u64..ROUNDS {
+        sum += u64(cipher.encrypt_cbc(iv, frame)[0])
+    }
+    let nanos = unsafe { Instant.now() }.nanos_since(start)
+    println("pure Calx AES-128, 160-byte frames: {nanos / ROUNDS} ns each (checksum {sum})")
+}

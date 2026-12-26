@@ -4,3 +4,27 @@ version = "1.0.0"
 api_version = "1.22"
 protocol = [779]
 capabilities = ["live", "udp_listen", "modded_clients", "commands", "persistence", "raw_packets"]
+
+# What Calcite's plugin store shows. The server doesn't read it.
+[directory]
+summary = "Voice chat for players who have the Simple Voice Chat mod: proximity, whisper and groups. Unofficial."
+category = "chat"
+tags = ["voice", "voice-chat", "proximity", "groups", "audio"]
+homepage = "https://github.com/XenonIsAwesome/earshot"
+source = "https://github.com/XenonIsAwesome/earshot"
+issues = "https://github.com/XenonIsAwesome/earshot/issues"
+license = "MIT"
+notes = "The first release."
+description_file = "assets/description.md"
+commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [password]", "/voicechat leave"]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+
+[directory.compatibility.players]
+mod = "Simple Voice Chat"
+mod_version = "2.7.x"
+loader = "fabric"
+loader_version = "0.20.1"

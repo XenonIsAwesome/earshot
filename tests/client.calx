@@ -27,7 +27,7 @@ pub struct Heard {
     pub x: f64 = 0.0
     pub y: f64 = 0.0
     pub z: f64 = 0.0
-    /// Milliseconds since the program started, when it arrived.
+    /// Microseconds since the program started, when it arrived.
     pub at: i64 = 0
 }
 
@@ -70,6 +70,10 @@ pub struct Client {
     pub pings: i32 = 0
     /// Datagrams of any sort received.
     pub datagrams: i32 = 0
+    /// For a load test: rather than keeping sounds, keep how long each took, out of the send
+    /// time its first 8 bytes hold, in microseconds.
+    pub measure: bool = false
+    pub delays: List<i64> = []
 }
 
 /// Walks an unnamed NBT value and gathers its strings: those a component shows (under "text",
@@ -310,7 +314,12 @@ impl Client {
             if r.left() != 0 {
                 fail "bytes left after a sound packet"
             }
-            self.heard.push(h)
+            if self.measure {
+                var sent = Reader { data: h.opus.copy() }
+                self.delays.push(now - try sent.long())
+            } else {
+                self.heard.push(h)
+            }
         } else {
             fail "an unexpected voice packet {kind}"
         }
@@ -531,7 +540,11 @@ impl World {
     }
 
     pub fn now(self) -> i64 {
-        return i64.wrap(unsafe { Instant.now() }.nanos_since(self.origin) / 1000000)
+        return self.micros() / 1000
+    }
+
+    pub fn micros(self) -> i64 {
+        return i64.wrap(unsafe { Instant.now() }.nanos_since(self.origin) / 1000)
     }
 
     /// Connects a new player and gives its number.
@@ -563,7 +576,6 @@ impl World {
     pub fn pump(mut self, ms: i64) ! String {
         var events: List<Event> = []
         self.net.poll(ms, mut events)
-        let now = self.now()
         for e in events {
             match e {
                 Event.Received(conn) => {
@@ -577,7 +589,7 @@ impl World {
                     for i in 0usize..self.clients.len() {
                         if self.clients[i].udp.id() == udp.id() {
                             while let d = self.clients[i].udp.receive_from() {
-                                try self.clients[i].datagram(d.bytes, now)
+                                try self.clients[i].datagram(d.bytes, self.micros())
                             }
                         }
                     }

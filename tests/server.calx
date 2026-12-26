@@ -13,6 +13,14 @@ pub const VOICE_PORT: u16 = 24454
 const PROPERTIES: str = "server-ip=127.0.0.1\nserver-port=25996\nonline-mode=false\nlevel-type=minecraft:flat\ngamemode=creative\nspawn-protection=0\nmax-players=100\nspawn-monsters=false\nmotd=Earshot test server\n"
 const CALCITE_PROPERTIES: str = "heartbeat=false\nprofile-upload=false\nauto-update=off\nhot-restart=false\ncrash-guard=false\n"
 
+/// Builds run/earshot.calcite, so what's tested is what's in the working folder.
+pub fn build(root: String) ! String {
+    match Command.new("calx").args(["run", "--release", "tools/bundle.calx"]).dir(root.copy()).run() {
+        ok => {},
+        err(e) => fail "the plugin didn't build: {e}",
+    }
+}
+
 pub struct Server {
     pub dir: String
     pub child: Child

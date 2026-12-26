@@ -2,10 +2,10 @@
 //
 //   calx run --release tests/integration.calx
 //
-// after tools/bundle.calx made run/earshot.calcite. CALCITE names another server program.
+// after tools/setup.calx. It builds the plugin first. CALCITE names another server program.
 
 import client.{World}
-import server.{PORT, Server, VOICE_PORT}
+import server.{PORT, Server, VOICE_PORT, build}
 import earshot.proto.{GroupInfo, PlayerState, TYPE_GROUP_SOUND, TYPE_LOCATION_SOUND, TYPE_PLAYER_SOUND, ping_id}
 import earshot.wire.{Writer}
 import std.fs.{absolute, write_text}
@@ -155,6 +155,7 @@ fn place(w: World, s: Server, i: usize, x: f64, z: f64) ! String {
 
 fn main() ! String {
     let ok(root) = absolute(".") else fail "no folder"
+    try build(root.copy())
     let bundle = "{root}/run/earshot.calcite"
     var s = try Server.start(root.copy(), "{root}/run/test", bundle)
     var w = try World.new(PORT, VOICE_PORT)
