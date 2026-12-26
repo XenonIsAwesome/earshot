@@ -50,7 +50,12 @@ mkfifo "$work/console"
 ( cd "$work/server" && exec "$calcite" < "$work/console" > server.log 2>&1 ) &
 server=$!
 exec 3> "$work/console"
+clients=()
 cleanup() {
+    # The clients are still running only if the script was cut short.
+    for pid in "${clients[@]}"; do
+        kill "$pid" 2> /dev/null || true
+    done
     echo stop >&3 || true
     wait "$server" || true
     kill "$tone" 2> /dev/null || true
@@ -75,7 +80,6 @@ for attempt in 1 2 3; do
 done
 
 # Each client builds and runs in a copy of the project, as two builds can't share one.
-clients=()
 # Xvfb offers no GLX visual the game accepts, so SDL opens the window through EGL. Mesa draws in
 # software.
 export SDL_VIDEO_FORCE_EGL=1

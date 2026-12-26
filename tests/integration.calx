@@ -125,6 +125,25 @@ fn join_voice(w: mut World, name: str, compat: i32 = 21) -> usize ! String {
     return i
 }
 
+/// A client whose channels reach the server only after it has asked for a secret: the answer
+/// waits for them, so that it isn't lost, and goes out once.
+fn late_channels(w: mut World) ! String {
+    println("channels announced late")
+    let i = try w.join(String("Lena"), 21, false)
+    try wait_play(mut w, i)
+    w.clients[i].request_secret(w.net)
+    try w.run(400)
+    try check(w.clients[i].secrets == 0, "nothing is sent before the channels are announced")
+    w.clients[i].announce(w.net, 22)
+    try wait_connected(mut w, [i].to_list())
+    try check(not w.clients[i].states.is_empty(), "the states came too")
+    w.clients[i].announce(w.net, 22)
+    try w.run(1500)
+    try check(w.clients[i].secrets == 1, "one secret, once")
+    w.leave(i)
+    try w.run(300)
+}
+
 /// A speaks one frame; everyone gets time to hear it.
 fn talk(w: mut World, speaker: usize, seq: i64, whisper: bool = false) ! String {
     clear_heard(mut w)
@@ -180,6 +199,7 @@ fn scenarios(w: mut World, s: Server) ! String {
     try commands(mut w, s)
     try ping_and_garbage(mut w)
     try reconnect(mut w, s)
+    try late_channels(mut w)
     try reload(mut w, s)
     try incompatible(mut w)
     try other_settings(mut w, s)

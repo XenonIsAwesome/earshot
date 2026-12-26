@@ -47,6 +47,8 @@ pub struct Client {
     pub alive: bool = true
     /// Whether it opens the voice connection by itself once it has a secret.
     pub auto_voice: bool = true
+    /// Whether it says which channels it takes while it configures.
+    pub announces: bool = true
     pub got: List<u8> = []
     pub stage: Stage = Stage.Login
     pub packed: bool = false
@@ -170,7 +172,8 @@ impl Client {
         self.send(net, 0, me.out)
     }
 
-    fn announce(self, net: Net) {
+    /// Sends `minecraft:register`, as the packet `packet` of its state.
+    pub fn announce(self, net: Net, packet: u32) {
         var channels: List<str> = [CH_SECRET, CH_STATE, CH_STATES, CH_REMOVE_STATE, CH_JOINED_GROUP, CH_ADD_GROUP, CH_REMOVE_GROUP]
         if self.compat == COMPAT_2_5 {
             channels = [CH_SECRET, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_JOINED_GROUP, CH_ADD_GROUP, CH_REMOVE_GROUP]
@@ -185,7 +188,7 @@ impl Client {
             first = false
             w.raw(c.to_bytes())
         }
-        self.send(net, 2, w.out)
+        self.send(net, packet, w.out)
     }
 
     // --- what it sends in play ---------------------------------------------------------------------
@@ -441,9 +444,15 @@ impl Client {
             let (why, _) = try component(rest)
             fail "disconnected during configuration: {why}"
         } else if id == 3 {
-            self.announce(net)
+            if self.announces {
+                self.announce(net, 2)
+            }
             self.send(net, 3, [])
             self.stage = Stage.Play
+            // And again in play, as a Fabric client does.
+            if self.announces {
+                self.announce(net, 22)
+            }
         } else if id == 4 {
             self.send(net, 4, rest)
         } else if id == 5 {
@@ -548,12 +557,12 @@ impl World {
     }
 
     /// Connects a new player and gives its number.
-    pub fn join(mut self, name: String, compat: i32 = 21) -> usize ! String {
+    pub fn join(mut self, name: String, compat: i32 = 21, announces: bool = true) -> usize ! String {
         let ok(conn) = self.net.connect(String("127.0.0.1"), self.port) else fail "can't connect to the server"
         let ok(udp) = self.net.bind_udp(String("127.0.0.1"), 0) else fail "can't bind a UDP socket"
         let ok(ips) = resolve(String("127.0.0.1")) else fail "no address"
         let server = Address { ip: ips[0], port: self.voice_port }
-        let client = Client { name: name.copy(), conn: conn, udp: udp, server: server, compat: compat, id: Uuid.nil() }
+        let client = Client { name: name.copy(), conn: conn, udp: udp, server: server, compat: compat, id: Uuid.nil(), announces: announces }
         client.hello(self.net, self.port)
         self.clients.push(client)
         return self.clients.len() - 1

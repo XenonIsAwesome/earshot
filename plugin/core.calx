@@ -22,6 +22,9 @@ const PING_LINGER: i64 = 1000
 const PING_LIMIT: i64 = 6000
 const LOG_COOLDOWN: i64 = 10000
 const NOTICE_COOLDOWN: i64 = 30000
+/// How long an answer to a request for a secret waits for the client to announce its channels,
+/// before it goes out anyway, for a client that announced them where the plugin didn't see it.
+const ANNOUNCE_WAIT: i64 = 1000
 /// The most bytes of a server list ping: an id and a time.
 const PING_BYTES: usize = 24
 
@@ -74,6 +77,11 @@ struct Session {
     compat: i32? = none
     secret: Secret? = none
     link: Link? = none
+    /// Whether the client has said which channels it takes: until then, what's sent to it in play
+    /// doesn't arrive.
+    announced: bool = false
+    /// When to answer a request for a secret whose channels haven't been announced by then.
+    answer_at: i64? = none
     at: Spot = Spot {}
     spectator: bool = false
     camera: Uuid? = none
@@ -353,7 +361,7 @@ impl Core {
             self.warn_about(id, "incompatible voice chat version {version}{hint}", now)
             return
         }
-        if self.sessions[id].secret != none {
+        if self.sessions[id].secret != none or self.sessions[id].answer_at != none {
             self.warn_about(id, String("asked for a secret again; ignored"), now)
             return
         }
@@ -364,11 +372,28 @@ impl Core {
             self.warn_about(id, String("asked for a secret, but the voice socket isn't open"), now)
             return
         }
-        self.start_voice(id)
+        if self.sessions[id].announced {
+            self.start_voice(id)
+        } else {
+            self.sessions[id].answer_at = some(now + ANNOUNCE_WAIT)
+        }
+    }
+
+    /// A client has said, in play, which channels it takes, so an answer it's waiting for can go
+    /// out. It's never sent twice: a client that gets two secrets can end up with no connection.
+    pub fn announced(mut self, id: Uuid) {
+        if not self.sessions.contains(id) {
+            return
+        }
+        self.sessions[id].announced = true
+        if self.sessions[id].answer_at != none {
+            self.start_voice(id)
+        }
     }
 
     /// Sends a compatible client every state and group, then a fresh secret.
     fn start_voice(mut self, id: Uuid) {
+        self.sessions[id].answer_at = none
         let version = self.version(id)
         var all = List<PlayerState>()
         for (_, s) in self.sessions {
@@ -750,6 +775,21 @@ impl Core {
         }
         self.enforce(now)
         self.run_tests(now)
+        self.answer_waiting(now)
+    }
+
+    fn answer_waiting(mut self, now: i64) {
+        var due = List<Uuid>()
+        for (id, s) in self.sessions {
+            if let at = s.answer_at {
+                if now >= at and self.available {
+                    due.push(id)
+                }
+            }
+        }
+        for id in due {
+            self.start_voice(id)
+        }
     }
 
     fn keep_alive(mut self, now: i64) {

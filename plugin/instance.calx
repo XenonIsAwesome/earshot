@@ -21,6 +21,7 @@ import wire.{Reader}
 /// The channels of the messages the plugin sends itself from the network thread.
 pub const PAYLOAD_MESSAGE: u32 = 1
 pub const CAMERA_MESSAGE: u32 = 2
+pub const ANNOUNCED_MESSAGE: u32 = 3
 /// The number the voice socket's results come back with.
 const SOCKET_CALLBACK: u32 = 1
 /// Audio that waited longer than this is no longer worth hearing.
@@ -105,6 +106,8 @@ impl Instance {
                 self.payload(c, input)
             } else if target == u64(CAMERA_MESSAGE) {
                 self.camera(c, input)
+            } else if target == u64(ANNOUNCED_MESSAGE) {
+                self.announced(c, input)
             }
         }
     }
@@ -305,6 +308,16 @@ impl Instance {
         let data = input[r.at..].copy()
         let id = self.sender(c, handle) else return
         self.core.payload(id, channel, data, self.clock.millis())
+    }
+
+    fn announced(mut self, c: LiveCtx, input: List<u8>) {
+        var r = Reader { data: input.copy() }
+        let raw = match r.long() {
+            ok(n) => n,
+            err(_) => return,
+        }
+        let id = self.sender(c, u64.wrap(raw)) else return
+        self.core.announced(id)
     }
 
     fn camera(mut self, c: LiveCtx, input: List<u8>) {

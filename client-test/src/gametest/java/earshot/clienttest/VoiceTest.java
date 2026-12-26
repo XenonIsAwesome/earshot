@@ -63,7 +63,8 @@ public class VoiceTest implements FabricClientGameTest {
         log("hears " + other);
 
         if (role.equals("A")) {
-            context.runOnClient(client -> ClientServerNetManager.sendToServer(new CreateGroupPacket(GROUP, PASSWORD, Group.Type.NORMAL)));
+            // An open group, so the other player goes on hearing this one if it's still waiting to.
+            context.runOnClient(client -> ClientServerNetManager.sendToServer(new CreateGroupPacket(GROUP, PASSWORD, Group.Type.OPEN)));
             await(context, "being in the group", client -> ClientManager.getPlayerStateManager().getGroupID() != null);
             await(context, other + " in the group", client -> {
                 PlayerState state = stateOf(other);

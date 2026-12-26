@@ -501,6 +501,7 @@ fn take_secret(fake: mut Fake, actions: List<Action>) {
 fn connect(core: mut Core, n: u64, now: i64, version: i32 = 21) -> Fake {
     var fake = Fake { who: id(n), peer: 100 + n, version: version, connection: Uuid.nil() }
     core.join(fake.who, "p{n}", Perms {}, now)
+    core.announced(fake.who)
     core.payload(fake.who, String(CH_REQUEST_SECRET), encode_request_secret(version), now)
     take_secret(mut fake, core.take())
     reconnect(mut core, fake, now)
@@ -549,6 +550,7 @@ fn a_wrong_nonce_or_endpoint_connects_nothing() {
     var core = server(Config {})
     var a = Fake { who: id(1), peer: 101, connection: Uuid.nil() }
     core.join(a.who, String("a"), Perms {}, 0)
+    core.announced(a.who)
     core.payload(a.who, String(CH_REQUEST_SECRET), encode_request_secret(21), 0)
     take_secret(mut a, core.take())
     core.datagram(101, wrapped(a, ClientPacket.Authenticate), false, 0)
@@ -565,6 +567,7 @@ fn a_wrong_nonce_or_endpoint_connects_nothing() {
 fn requests_are_checked_and_repeats_ignored() {
     var core = server(Config {})
     core.join(id(1), String("a"), Perms {}, 0)
+    core.announced(id(1))
     core.payload(id(1), String(CH_REQUEST_SECRET), encode_request_secret(17), 0)
     var out = core.take()
     assert(chats(out).contains("compatibility 21") and payloads(out, id(1), CH_SECRET).is_empty() and payloads(out, id(1), CH_STATES).is_empty())
@@ -837,4 +840,29 @@ fn a_saved_record_brings_voice_back() {
     assert(payloads(out, a.who, CH_SECRET).len() == 1 and payloads(out, a.who, CH_ADD_GROUP).len() == 1)
     let mine = decode_states(payloads(out, a.who, CH_STATES)[0])![0].copy()
     assert(mine.muted and mine.group == some(groups[0].id))
+}
+
+@test
+fn a_secret_waits_for_the_channels_to_be_announced() {
+    var core = server(Config {})
+    var a = Fake { who: id(1), peer: 101, connection: Uuid.nil() }
+    core.join(a.who, String("a"), Perms {}, 0)
+    core.payload(a.who, String(CH_REQUEST_SECRET), encode_request_secret(21), 0)
+    assert(payloads(core.take(), a.who, CH_SECRET).is_empty())
+    core.announced(a.who)
+    take_secret(mut a, core.take())
+    // Once is all: a second secret can leave a client with no connection.
+    core.announced(a.who)
+    core.tick(5000)
+    assert(payloads(core.take(), a.who, CH_SECRET).is_empty())
+    reconnect(mut core, a, 5000)
+    // A client whose announcement never shows is answered after a while.
+    var b = Fake { who: id(2), peer: 102, connection: Uuid.nil() }
+    core.join(b.who, String("b"), Perms {}, 6000)
+    core.payload(b.who, String(CH_REQUEST_SECRET), encode_request_secret(21), 6000)
+    _ = core.take()
+    core.tick(6500)
+    assert(payloads(core.take(), b.who, CH_SECRET).is_empty())
+    core.tick(7100)
+    take_secret(mut b, core.take())
 }
