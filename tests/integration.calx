@@ -672,18 +672,17 @@ fn other_settings(w: mut World, s: Server) ! String {
     try check(hears(w, b, TYPE_GROUP_SOUND, a) and silent(w, 2), "still heard only by Bob after a reload")
     try s.console(String("spectate"))
     try s.console(String("gamemode creative Alice"))
-    // A client can't pass itself off as looking through someone's eyes: a short payload of its
-    // own looks just like the packet that says so. The server numbers the first players low
-    // enough that a channel name can be as long as Alice's number.
+    // A client can't pass itself off as looking through someone's eyes: a payload of its own
+    // looks just like the packet that says so, with a channel name as long as Alice's number.
     let number = try entity_id(s, "Alice")
-    try check(number <= 4, "Alice's number fits in a packet of five bytes")
     try s.console(String("gamemode spectator Bob"))
     try w.run(800)
-    var forged: List<u8> = [u8.wrap(number)]
+    var forged = Writer {}
+    forged.varint(u32.wrap(number))
     for _ in 0..number {
-        forged.push(u8.wrap('a'))
+        forged.byte(u8.wrap('a'))
     }
-    w.clients[b].send(w.net, 22, forged)
+    w.clients[b].send(w.net, 22, forged.out)
     try w.run(400)
     try talk(mut w, b, 44)
     try check(hears(w, a, TYPE_LOCATION_SOUND, b) and hears(w, six, TYPE_LOCATION_SOUND, b), "a forged camera changes nothing")
