@@ -90,7 +90,10 @@ for role in A B; do
     printf '%s\n' config_version=2 onboarding_finished=true microphone_activation_type=VOICE voice_activation_threshold=-60.0 \
         muted=false disabled=false denoiser=false automatic_gain_control=false voice_activity_detection=false \
         > "$dir/build/run/clientGameTest/config/voicechat/voicechat-client.properties"
-    ( cd "$dir" && exec timeout 900 xvfb-run -a -s "-screen 0 1280x720x24 +extension GLX +render" ./gradlew --no-daemon -Prole=$role "${svc_args[@]}" runClientGameTest > client.log 2>&1 ) &
+    # The mod unpacks its native libraries to the same paths under the temporary directory, so
+    # two clients that start at once can crash each other (SIGBUS). Each gets its own.
+    mkdir -p "$dir/tmp"
+    ( cd "$dir" && JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$dir/tmp" exec timeout 900 xvfb-run -a -s "-screen 0 1280x720x24 +extension GLX +render" ./gradlew --no-daemon -Prole=$role "${svc_args[@]}" runClientGameTest > client.log 2>&1 ) &
     clients+=($!)
 done
 
