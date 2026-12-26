@@ -11,7 +11,7 @@ pub const PORT: u16 = 25996
 pub const VOICE_PORT: u16 = 24454
 
 const PROPERTIES: str = "server-ip=127.0.0.1\nserver-port=25996\nonline-mode=false\nlevel-type=minecraft:flat\ngamemode=creative\nspawn-protection=0\nmax-players=100\nspawn-monsters=false\nmotd=Earshot test server\n"
-const CALCITE_PROPERTIES: str = "heartbeat=false\nprofile-upload=false\nauto-update=off\nhot-restart=false\ncrash-guard=false\n"
+const CALCITE_PROPERTIES: str = "heartbeat=false\nprofile-upload=false\nauto-update=off\ncrash-guard=false\n"
 
 /// Builds run/earshot.calcite, so what's tested is what's in the working folder.
 pub fn build(root: String) ! String {
@@ -28,9 +28,10 @@ pub struct Server {
 
 impl Server {
     /// Starts a server in `dir` with a fresh world and the bundle `bundle`, `CALCITE` naming the
-    /// program, and waits until voice chat is ready. The test server accepts Minecraft's EULA,
+    /// program, and waits until it says `ready`. With `hot_restart`, `restart` keeps players
+    /// connected. The test server accepts Minecraft's EULA,
     /// which its owner has agreed to for disposable test servers.
-    pub fn start(root: String, dir: String, bundle: String, config: String = "") -> Server ! String {
+    pub fn start(root: String, dir: String, bundle: String, config: String = "", ready: str = "Voice chat is ready", hot_restart: bool = false) -> Server ! String {
         let program = variable("CALCITE") ?? "{root}/run/server/calcite/calcite"
         if not is_file(program.copy()) {
             fail "there's no Calcite at {program}: run tools/setup.calx, or set CALCITE"
@@ -47,7 +48,8 @@ impl Server {
             fail "can't copy the bundle: {e}"
         }
         for (name, text) in [("eula.txt", "eula=true\n"), ("server.properties", PROPERTIES), ("calcite.properties", CALCITE_PROPERTIES)] {
-            if let err(e) = write_text("{dir}/{name}", String(text)) {
+            let more = if name == "calcite.properties" { "hot-restart={hot_restart}\n" } else { String() }
+            if let err(e) = write_text("{dir}/{name}", "{text}{more}") {
                 fail "{e}"
             }
         }
@@ -61,7 +63,7 @@ impl Server {
             err(e) => fail "can't start Calcite: {e}",
         }
         let server = Server { dir: dir.copy(), child: child }
-        try server.wait_log("Voice chat is ready", 1, 60000)
+        try server.wait_log(ready, 1, 60000)
         return server
     }
 

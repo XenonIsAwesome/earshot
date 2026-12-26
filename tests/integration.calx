@@ -9,7 +9,7 @@ import server.{PORT, Server, VOICE_PORT, build}
 import earshot.proto.{GroupInfo, PlayerState, TYPE_GROUP_SOUND, TYPE_LOCATION_SOUND, TYPE_PLAYER_SOUND, ping_id}
 import earshot.wire.{Writer}
 import std.fs.{absolute, write_text}
-import std.net.{Event}
+import std.net.{Event, Udp}
 import std.uuid.{Uuid}
 
 const WAIT: i64 = 8000
@@ -144,6 +144,54 @@ fn late_channels(w: mut World) ! String {
     try w.run(300)
 }
 
+/// On a server of its own: the offline mode warning, a voice port another program holds, and a
+/// restart that keeps the players connected.
+fn lifecycle(root: String, bundle: String) ! String {
+    println("a taken port, /restart")
+    var w = try World.new(PORT, VOICE_PORT)
+    let ok(holder) = w.net.bind_udp(String("127.0.0.1"), VOICE_PORT) else fail "can't hold the voice port"
+    var s = try Server.start(root.copy(), "{root}/run/lifecycle", bundle, "", "Trying again", true)
+    match restarted(mut w, s, holder) {
+        ok => try s.stop(),
+        err(e) => {
+            try s.stop()
+            fail e
+        },
+    }
+}
+
+fn restarted(w: mut World, s: Server, holder: Udp) ! String {
+    try check(s.log().contains("offline mode"), "the offline mode warning")
+    try check(s.log().contains("The voice socket failed") or s.log().contains("Couldn't open the voice socket"), "the bind failure is logged")
+    try check(s.count("Voice chat is ready") == 0, "no voice while the port is taken")
+    holder.close()
+    try s.wait_log("Voice chat is ready", 1, 30000)
+    let a = try join_voice(mut w, "Alice")
+    let b = try join_voice(mut w, "Bob")
+    w.clients[a].create_group(w.net, String("Stays"), none, 0)
+    try w.run(500)
+    let group = try group_of(w, a)
+    let secrets = [w.clients[a].secrets, w.clients[b].secrets]
+    w.clients[a].groups.clear()
+    w.clients[b].groups.clear()
+    try s.console(String("restart"))
+    let end = w.now() + 60000
+    while w.clients[a].secrets == secrets[0] or w.clients[b].secrets == secrets[1] {
+        try step(mut w, end, "new secrets after the restart")
+    }
+    try wait_connected(mut w, [a, b].to_list())
+    try w.run(500)
+    try check(w.clients[a].closed.is_empty() and w.clients[b].closed.is_empty(), "nobody was disconnected")
+    try check(w.clients[b].groups.contains(group), "the group survived the restart")
+    w.clients[a].leave_group(w.net)
+    try w.run(400)
+    try place(w, s, a, 0.5, 0.5)
+    try place(w, s, b, 5.5, 0.5)
+    try w.run(800)
+    try talk(mut w, a, 40)
+    try check(hears(w, b, TYPE_PLAYER_SOUND, a), "audio flows after the restart")
+}
+
 /// A speaks one frame; everyone gets time to hear it.
 fn talk(w: mut World, speaker: usize, seq: i64, whisper: bool = false) ! String {
     clear_heard(mut w)
@@ -189,6 +237,7 @@ fn main() ! String {
     try s.stop()
     try check(not s.log().contains("Plugin earshot was disabled"), "the plugin was never disabled")
     try check(not s.log().contains("panic"), "nothing panicked")
+    try lifecycle(root.copy(), bundle.copy())
     println("all integration tests passed")
 }
 

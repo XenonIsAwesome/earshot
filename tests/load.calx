@@ -85,6 +85,15 @@ fn talk(w: mut World, s: Server, speakers: usize, seconds: i64) -> Tally ! Strin
     return Tally { expected: expected, received: n, p50: delays[n / 2] / 1000, p99: delays[n * 99 / 100] / 1000, most: delays[n - 1] / 1000, tick: tick }
 }
 
+/// Whether the server's ticks fit in the 50 ms that 20 a second allow, 99 times in 100.
+fn keeps_up(tick: String) -> bool {
+    let at = tick.find("P99: ") else return false
+    let rest = tick[at + 5..].copy()
+    let end = rest.find("ms") else return false
+    let ms = f64.parse(rest[..end].copy()) else return false
+    return ms < 50.0
+}
+
 fn report(name: String, r: Tally) {
     let lost = if r.expected > r.received { r.expected - r.received } else { 0 }
     let permille = lost * 100000 / r.expected
@@ -178,5 +187,5 @@ fn run(w: mut World, s: Server, seconds: i64) -> bool ! String {
             fail "P{i} was dropped: {w.clients[i].closed}"
         }
     }
-    return ten.received == ten.expected and ten.p99 <= LIMIT_MS
+    return ten.received == ten.expected and ten.p99 <= LIMIT_MS and keeps_up(ten.tick.copy())
 }

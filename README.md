@@ -138,8 +138,11 @@ Positions used for routing may be one tick old.
 | 10 | 735,000 of 735,000 | 33 / 53 / 55 ms | 10 ms |
 | all 50 | 3,675,000 of 3,675,000 | 45 / 64 / 73 ms | 24 ms |
 
-The delay includes the simulated client's own handling. No packet was lost in either case, so the
-point where the server starts shedding wasn't reached with 50 speakers. Run it yourself:
+The delay includes the simulated client's own handling. The 10-speaker figures repeat well. With
+all 50 speaking the server is near what this machine can do, and results vary: another run lost
+0.058% of packets, with a p99 delay of 112 ms and a p99 tick time of 62 ms (below 20 ticks a
+second), though nothing crashed or was disabled. Treat somewhere around 50 simultaneous speakers as
+the limit on four cores. Run it yourself:
 
 ```bash
 calx run --release tests/load.calx
@@ -154,6 +157,8 @@ calx run --release tests/load.calx
 - The addon API and the relay (proxy) process aren't provided. Nothing is known to prevent the
   mod's proxy plugins from working, but it isn't tested.
 - Command and system messages are Earshot's own English text.
+- The mod's server drops microphone audio older than 500 ms. Calcite's datagrams carry no arrival
+  time, so Earshot instead drops audio that arrives after a tick has taken over 500 ms.
 - The reply with a new player's secret waits for their client to announce its channels, for at
   most a second.
 - The plugin is native code, not WebAssembly: see [docs/decisions.md](docs/decisions.md).
