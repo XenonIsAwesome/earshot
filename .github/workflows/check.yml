@@ -70,10 +70,11 @@ jobs:
           git fetch -q --depth 1 https://github.com/henkelmax/simple-voice-chat.git ${{ matrix.commit }}
           git checkout -q FETCH_HEAD
           # Its build fetches scripts and libraries from hosts that are sometimes briefly down.
-          for attempt in 1 2 3; do
+          # The waits double, up to 15 minutes in all. Each try keeps what the last one fetched.
+          for wait in 60 120 240 480 none; do
             ./gradlew --no-daemon :fabric:build -x test && break
-            [ $attempt -lt 3 ] || exit 1
-            sleep 60
+            [ $wait != none ] || exit 1
+            sleep $wait
           done
       - name: Real-client test
         run: |
