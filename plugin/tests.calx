@@ -1,9 +1,840 @@
-import core.{Core}
-import config.{read}
+// Unit tests: `calx test tests.calx` in this folder.
+
+import aes.{Aes128}
+import config.{Config, is_ip, listen_address, property, read}
+import core.{Action, Caller, Core, Perms}
+import crypto.{Cipher, nonce, same}
+import groups.{is_other, valid_name, valid_password}
+import messages.{Span, argument}
+import proto.{CH_ADD_GROUP, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_JOINED_GROUP, CH_LEAVE_GROUP, CH_REMOVE_GROUP, CH_REMOVE_STATE, CH_REQUEST_SECRET, CH_SECRET, CH_SET_GROUP, CH_STATE, CH_STATES, ClientPacket, CreateGroup, GroupInfo, JoinGroup, PlayerState, SecretInfo, Sound, client_envelope, decode_client_packet, decode_client_state, decode_create_group, decode_group, decode_joined_group, decode_request_secret, decode_secret, decode_set_group, decode_state, decode_states, decode_update_state, decode_uuid, encode_authenticate_ack, encode_client_packet, encode_client_state, encode_connection_check_ack, encode_create_group, encode_group, encode_group_sound, encode_joined_group, encode_keep_alive, encode_location_sound, encode_ping, encode_player_sound, encode_request_secret, encode_secret, encode_set_group, encode_state, encode_states, encode_uuid, open_client_envelope, open_server_envelope, ping_id, server_envelope}
+import ratelimit.{RateLimiter}
+import routing.{Heard, Ranges, Spot, Voice, route}
+import std.hash.{hmac_sha256}
+import std.uuid.{Uuid}
+import wire.{Reader, Writer}
+
+// --- helpers --------------------------------------------------------------------------------------
+
+fn digit(b: u8) -> u8 {
+    if b >= u8.wrap('0') and b <= u8.wrap('9') {
+        return b - u8.wrap('0')
+    }
+    return b - u8.wrap('a') + 10
+}
+
+fn hex(text: String) -> List<u8> {
+    let b = text.to_bytes()
+    var out = List<u8>()
+    var i = 0usize
+    while i + 1 < b.len() {
+        out.push(digit(b[i]) * 16 + digit(b[i + 1]))
+        i += 2
+    }
+    return out
+}
+
+fn id(n: u64) -> Uuid {
+    return Uuid.new(0u64, n)
+}
+
+// --- cryptography ---------------------------------------------------------------------------------
 
 @test
-fn builds() {
-    let (c, _) = read(String())
-    let core = Core.new(c)
-    assert(not core.available)
+fn aes_block_matches_fips_197() {
+    let cipher = Aes128.new(hex("000102030405060708090a0b0c0d0e0f"))!
+    let sealed = cipher.encrypt_block(hex("00112233445566778899aabbccddeeff"))
+    assert(sealed == hex("69c4e0d86a7b0430d8cdb78070b4c55a"))
+    assert(cipher.decrypt_block(sealed) == hex("00112233445566778899aabbccddeeff"))
+}
+
+@test
+fn aes_cbc_matches_nist_and_pads() {
+    let cipher = Aes128.new(hex("2b7e151628aed2a6abf7158809cf4f3c"))!
+    let iv = hex("000102030405060708090a0b0c0d0e0f")
+    let plain = hex("6bc1bee22e409f96e93d7e117393172a")
+    let sealed = cipher.encrypt_cbc(iv, plain)
+    assert(sealed.len() == 32)
+    assert(sealed[..16] == hex("7649abac8119b246cee98e9b12e9197d")[..])
+    assert(cipher.decrypt_cbc(iv, sealed) == some(plain))
+    assert(cipher.decrypt_cbc(iv, hex("7649abac8119b246cee98e9b12e9197d")) == none)
+    assert(cipher.decrypt_cbc(iv, hex("00")) == none)
+}
+
+@test
+fn gcm_matches_nist_and_refuses_tampering() {
+    let key: List<u8> = [0; 16]
+    let cipher = Cipher.new(key)!
+    // NIST's zero key, zero IV, one zero block.
+    var sealed = hex("000000000000000000000000")
+    sealed.extend(hex("0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"))
+    let zeros: List<u8> = [0; 16]
+    assert(cipher.open(sealed) == some(zeros))
+    sealed[20] ^= 1
+    assert(cipher.open(sealed) == none)
+}
+
+@test
+fn every_seal_has_a_new_iv() {
+    for legacy in [false, true] {
+        let key: List<u8> = [7; 16]
+        let cipher = Cipher.new(key, legacy)!
+        var seen = Set<String>()
+        let plain: List<u8> = [1, 2, 3]
+        for _ in 0..500 {
+            let sealed = cipher.seal(plain)
+            assert(cipher.open(sealed) == some(plain.copy()))
+            seen.insert("{sealed[..12].copy()}")
+        }
+        assert(seen.len() == 500)
+    }
+}
+
+@test
+fn nonce_is_the_hmac_of_connection_and_label() {
+    let key = "Jefe".to_bytes()
+    // RFC 4231, test case 2, checks the hash itself.
+    assert(hmac_sha256(key, "what do ya want for nothing?".to_bytes()) == hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    var message = id(5).to_bytes()
+    message.extend(hex("0000000000000009"))
+    assert(nonce(key, id(5), 9) == hmac_sha256(key, message)[..16].copy())
+    assert(nonce(key, id(5), 9) != nonce(key, id(5), 10))
+    assert(nonce(key, id(5), 9) != nonce(key, id(6), 9))
+    assert(same(hex("0102"), hex("0102")) and not same(hex("0102"), hex("0103")) and not same(hex("01"), hex("0102")))
+}
+
+// --- formats --------------------------------------------------------------------------------------
+
+@test
+fn payloads_have_the_formats_fixed_here() {
+    assert(encode_request_secret(21) == hex("00000015"))
+    assert(decode_request_secret(hex("00000015"))! == 21)
+    assert(encode_client_state(true, false) == hex("0100"))
+    assert(encode_uuid(id(3)) == hex("00000000000000000000000000000003"))
+    assert(encode_joined_group(some(id(2)), false) == hex("010000000000000000000000000000000200"))
+    assert(encode_joined_group(none, true) == hex("0001"))
+    let state = PlayerState { id: id(1), name: String("ab"), muted: true, disconnected: false, group: some(id(2)) }
+    assert(encode_state(state.copy(), 21) == hex("210000000000000000000000000000000102616200000000000000000000000000000002"))
+    // The older form: off, disconnected, id, name, group.
+    assert(encode_state(state, 20) == hex("0000000000000000000000000000000000010261620100000000000000000000000000000002"))
+    let group = GroupInfo { id: id(4), name: String("g"), has_password: true, persistent: false, hidden: true, kind: 2 }
+    assert(encode_group(group) == hex("0000000000000000000000000000000401670100010002"))
+    assert(encode_create_group(CreateGroup { name: String("g"), password: some(String("p")), kind: 1 }) == hex("01670101700001"))
+    assert(encode_set_group(JoinGroup { group: id(4), password: none }) == hex("0000000000000000000000000000000400"))
+}
+
+@test
+fn payloads_round_trip() {
+    let (muted, disabled) = decode_client_state(encode_client_state(true, true))!
+    assert(muted and disabled)
+    let one: List<u8> = [1]
+    assert(decode_update_state(one)!)
+    let (group, wrong) = decode_joined_group(encode_joined_group(some(id(9)), false))!
+    assert(group == some(id(9)) and not wrong)
+    assert(decode_uuid(encode_uuid(id(8)))! == id(8))
+    let state = PlayerState { id: id(1), name: String("Å😀"), force_muted: true, disabled: true, force_disabled: true }
+    let back = decode_state(encode_state(state.copy(), 21))!
+    assert(back.name == state.name and back.force_muted and back.disabled and back.force_disabled and back.disconnected and back.group == none)
+    let all = decode_states(encode_states([state.copy(), state.copy()], 21))!
+    assert(all.len() == 2)
+    let g = decode_group(encode_group(GroupInfo { id: id(4), name: String("team"), has_password: false, persistent: true, hidden: false, kind: 1 }))!
+    assert(g.name == "team" and g.persistent and g.kind == 1)
+    let c = decode_create_group(encode_create_group(CreateGroup { name: String("x"), password: none, kind: 2 }))!
+    assert(c.name == "x" and c.password == none and c.kind == 2)
+    let j = decode_set_group(encode_set_group(JoinGroup { group: id(3), password: some(String("s")) }))!
+    assert(j.group == id(3) and j.password == some(String("s")))
+}
+
+@test
+fn the_secret_payload_depends_on_the_version() {
+    let info = SecretInfo { secret: [1; 16], connection: id(2), port: 24454, player: id(3), codec: 0, mtu: 1275, distance: 48.0, keep_alive: 1000, groups: true, voice_host: String("h"), recording: false }
+    let new = encode_secret(info.copy(), 21)
+    let old = encode_secret(info.copy(), 18)
+    assert(new.len() == old.len() + 16)
+    assert(new[..32] == hex("0101010101010101010101010101010100000000000000000000000000000002")[..])
+    assert(old[..20] == hex("0101010101010101010101010101010100005f86")[..])
+    let back = decode_secret(new, 21)!
+    assert(back.port == 24454 and back.connection == id(2) and back.player == id(3) and back.voice_host == "h" and back.distance == 48.0)
+    assert(decode_secret(old, 18)!.connection == Uuid.nil())
+}
+
+@test
+fn client_packets_round_trip_and_have_fixed_formats() {
+    assert(encode_client_packet(ClientPacket.Mic(hex("aabb"), 5, true)) == hex("0102aabb000000000000000501"))
+    assert(encode_client_packet(ClientPacket.Authenticate) == hex("05"))
+    assert(encode_client_packet(ClientPacket.KeepAlive) == hex("08"))
+    for packet in [ClientPacket.Mic(hex("01"), -1, false), ClientPacket.Authenticate, ClientPacket.KeepAlive, ClientPacket.Ping(id(1), 7), ClientPacket.ConnectionCheck(hex("000102030405060708090a0b0c0d0e0f"))] {
+        let back = decode_client_packet(encode_client_packet(packet.copy()), false)!
+        assert(encode_client_packet(back) == encode_client_packet(packet.copy()))
+    }
+}
+
+@test
+fn server_packets_have_fixed_formats() {
+    let sound = Sound { channel: id(1), sender: id(2), opus: hex("ff"), seq: 3 }
+    let head = "0000000000000000000000000000000100000000000000000000000000000002"
+    assert(encode_group_sound(sound.copy()) == hex("03{head}01ff000000000000000300"))
+    assert(encode_player_sound(sound.copy(), 2.0f32, true) == hex("02{head}01ff00000000000000034000000001"))
+    assert(encode_location_sound(sound, 1.0, 2.0, 3.0, 2.0f32) == hex("04{head}3ff00000000000004000000000000000400800000000000001ff00000000000000034000000000"))
+    assert(encode_authenticate_ack(hex("0102")) == hex("060102"))
+    assert(encode_keep_alive() == hex("08"))
+    assert(encode_connection_check_ack() == hex("0a"))
+    assert(encode_ping(id(1), 2) == hex("07000000000000000000000000000000010000000000000002"))
+}
+
+@test
+fn envelopes() {
+    let framed = client_envelope(id(1), hex("abcd"))
+    assert(framed == hex("ff0000000000000000000000000000000102abcd"))
+    let (who, sealed) = open_client_envelope(framed)!
+    assert(who == id(1) and sealed == hex("abcd"))
+    assert(open_server_envelope(server_envelope(hex("01")))! == hex("01"))
+}
+
+@test
+fn malformed_input_is_refused() {
+    let junk: List<List<u8>> = [[], hex("00"), hex("ff"), hex("ffffffffffffffffffff"), hex("ffffff7f41")]
+    for data in junk {
+        match decode_request_secret(data) {
+            ok(_) => panic("accepted rubbish"),
+            err(_) => {},
+        }
+        match decode_create_group(data) {
+            ok(_) => panic("accepted rubbish"),
+            err(_) => {},
+        }
+        match decode_set_group(data) {
+            ok(_) => panic("accepted rubbish"),
+            err(_) => {},
+        }
+        match decode_state(data) {
+            ok(_) => panic("accepted rubbish"),
+            err(_) => {},
+        }
+        match decode_group(data) {
+            ok(_) => panic("accepted rubbish"),
+            err(_) => {},
+        }
+        match open_client_envelope(data) {
+            ok(_) => panic("accepted rubbish"),
+            err(_) => {},
+        }
+    }
+    match decode_client_state(hex("010000")) {
+        ok(_) => panic("accepted rubbish"),
+        err(_) => {},
+    }
+    match decode_client_packet(hex("63"), false) {
+        ok(_) => panic("accepted rubbish"),
+        err(_) => {},
+    }
+    match decode_client_packet(hex("0500"), false) {
+        ok(_) => panic("accepted rubbish"),
+        err(_) => {},
+    }
+    match decode_client_packet(hex("01ffff03"), false) {
+        ok(_) => panic("accepted rubbish"),
+        err(_) => {},
+    }
+    // A mic packet with more opus than any client sends.
+    var big = Writer {}
+    big.byte(1)
+    let opus: List<u8> = [0; 1276]
+    big.array(opus)
+    big.long(1)
+    big.flag(false)
+    match decode_client_packet(big.out, false) {
+        ok(_) => panic("accepted rubbish"),
+        err(_) => {},
+    }
+    var r = Reader { data: hex("ffffffffff") }
+    match r.varint() {
+        ok(_) => panic("accepted rubbish"),
+        err(_) => {},
+    }
+}
+
+// --- names, settings, limits ----------------------------------------------------------------------
+
+@test
+fn group_names_and_passwords() {
+    assert(valid_name(String("Team 1")))
+    assert(valid_name(String("ünï 😀")))
+    assert(not valid_name(String("")))
+    assert(not valid_name(String(" lead")))
+    assert(not valid_name(String("a\nb")))
+    assert(not valid_name(String("a\u{200b}b")))
+    assert(valid_name(String("abcdefghijklmnopqrstuvwx")))
+    assert(not valid_name(String("abcdefghijklmnopqrstuvwxy")))
+    assert(valid_password(String(" spaces are fine ")))
+    assert(not valid_password(String("")))
+    assert(is_other(0) and is_other(0xE000) and not is_other(65))
+}
+
+@test
+fn settings_are_read_and_clamped() {
+    let (c, warnings) = read(String("port = 80\nmax_voice_distance = 0\nmtu_size = 9999\ncodec = \"AUDIO\"\nbackwards_compatibility = true\nwhat = 1\n"))
+    assert(c.port == 24454 and c.max_voice_distance == 1.0 and c.mtu_size == 2048 and c.codec == 1 and c.backwards_compatibility)
+    assert(warnings.len() == 4)
+    let (d, none_) = read(String())
+    assert(none_.is_empty() and d.port == 24454 and d.keep_alive == 1000 and d.tcp_rate_limit == 16 and d.broadcast_range == -1.0 and d.allow_pings and not d.force_voice_chat)
+    let (broken, said) = read(String("= ="))
+    assert(broken.port == 24454 and said.len() == 1)
+    let (minus, _) = read(String("port = -1\nbind_address = \"nonsense\"\n"))
+    assert(minus.port == -1 and minus.bind_address.is_empty())
+}
+
+@test
+fn where_to_listen() {
+    let c = Config {}
+    assert(listen_address(c.copy(), String(), 25565) == "0.0.0.0:24454")
+    assert(listen_address(c.copy(), String("127.0.0.1"), 25565) == "0.0.0.0:24454")
+    assert(listen_address(c.copy(), String("10.0.0.2"), 25565) == "10.0.0.2:24454")
+    let (all, _) = read(String("port = -1\nbind_address = \"*\"\n"))
+    assert(listen_address(all, String("10.0.0.2"), 25599) == "0.0.0.0:25599")
+    let (six, _) = read(String("bind_address = \"::1\"\n"))
+    assert(listen_address(six, String(), 25565) == "[::1]:24454")
+    assert(is_ip(String("192.168.0.1")) and is_ip(String("fe80::1")) and not is_ip(String("example.com")) and not is_ip(String("1.2.3")))
+    assert(property(String("# c\nserver-ip = 1.2.3.4\n"), "server-ip") == some(String("1.2.3.4")))
+    assert(property(String("a=1"), "b") == none)
+}
+
+@test
+fn command_arguments_are_quoted_when_needed() {
+    assert(argument(String("plain-1")) == "plain-1")
+    assert(argument(String("two words")) == "\"two words\"")
+    assert(argument(String("q\"\\")) == "\"q\\\"\\\\\"")
+}
+
+@test
+fn the_rate_limit_averages_over_five_seconds() {
+    var limit = RateLimiter.new(10)
+    for _ in 0..50 {
+        assert(not limit.over(1000))
+    }
+    assert(limit.over(1000))
+    var steady = RateLimiter.new(10)
+    for i in 0i64..1000i64 {
+        assert(not steady.over(i * 100))
+    }
+    var off = RateLimiter.new(-1)
+    for _ in 0..10000 {
+        assert(not off.over(0))
+    }
+}
+
+// --- routing --------------------------------------------------------------------------------------
+
+fn ranges() -> Ranges {
+    return Ranges { voice: 48.0, whisper: 24.0, broadcast: -1.0, spectator_interaction: false, spectator_possession: false }
+}
+
+fn at(x: f64, world: u64 = 1) -> Spot {
+    return Spot { world: world, x: x, eye_y: 1.6 }
+}
+
+fn voice(n: u64, x: f64, group: u64 = 0, kind: u16 = 0, world: u64 = 1) -> Voice {
+    var v = Voice { id: id(n), at: at(x, world), hears: true, group_kind: kind }
+    if group != 0 {
+        v.group = some(id(group))
+    }
+    return v
+}
+
+/// "player 2, group 3" and so on.
+fn heard(list: List<Heard>) -> String {
+    var all = List<String>()
+    for h in list {
+        match h {
+            Heard.Group(to) => all.push("g{to.low}"),
+            Heard.Player(to, far, quiet) => all.push("p{to.low}:{i64.saturate(far)}{if quiet { "w" } else { "" }}"),
+            Heard.Location(to, _, y, _, far) => all.push("l{to.low}:{i64.saturate(far)}@{y}"),
+        }
+    }
+    return all.join(" ")
+}
+
+@test
+fn proximity_follows_distance_world_and_whisper() {
+    let a = voice(1, 0.0)
+    let all: List<Voice> = [a, voice(2, 48.0), voice(3, 49.0), voice(4, 50.0), voice(5, 1.0, world: 2)]
+    assert(heard(route(a, all, false, ranges())) == "p2:48 p3:48")
+    assert(heard(route(a, all, true, ranges())) == "p2:24w p3:24w")
+    var wide = ranges()
+    wide.broadcast = 60.0
+    assert(heard(route(a, all, false, wide)) == "p2:48 p3:48 p4:48")
+    wide.broadcast = 0.0
+    assert(heard(route(a, all, false, wide)) == "p2:48")
+}
+
+@test
+fn groups_route_by_type() {
+    for (kind, want) in [(0u16, "g2"), (1u16, "g2 p3:48"), (2u16, "g2")] {
+        let a = voice(1, 0.0, 9, kind)
+        let all: List<Voice> = [a, voice(2, 200.0, 9, kind), voice(3, 1.0)]
+        assert(heard(route(a, all, false, ranges())) == String(want))
+    }
+    // An outsider reaches members of normal and open groups nearby, not isolated ones.
+    let a = voice(1, 0.0)
+    let all: List<Voice> = [a, voice(2, 1.0, 8, 0), voice(3, 1.0, 9, 1), voice(4, 1.0, 7, 2)]
+    assert(heard(route(a, all, false, ranges())) == "p2:48 p3:48")
+}
+
+@test
+fn who_cannot_hear_or_speak() {
+    var a = voice(1, 0.0)
+    var deaf = voice(2, 1.0)
+    deaf.hears = false
+    assert(heard(route(a, [a, deaf], false, ranges())).is_empty())
+    a.silenced = true
+    assert(heard(route(a, [a, voice(2, 1.0)], false, ranges())).is_empty())
+}
+
+@test
+fn spectators() {
+    var a = voice(1, 0.0)
+    a.spectator = true
+    let b = voice(2, 1.0)
+    let all: List<Voice> = [a, b]
+    // With neither setting, a spectator is heard like anyone.
+    assert(heard(route(a, all, false, ranges())) == "p2:48")
+    var r = ranges()
+    r.spectator_interaction = true
+    assert(heard(route(a, all, false, r)) == "l2:48@1.6")
+    r.spectator_possession = true
+    a.camera = some(id(2))
+    assert(heard(route(a, [a, b, voice(3, 1.0)], false, r)) == "g2")
+}
+
+// --- the core: handshake, groups, timeouts, commands ----------------------------------------------
+
+/// A client of the core: what it was sent, and its cipher once it has a secret.
+struct Fake {
+    who: Uuid
+    peer: u64
+    version: i32 = 21
+    cipher: Cipher? = none
+    connection: Uuid
+}
+
+fn server(config: own Config) -> Core {
+    var core = Core.new(config)
+    core.port = 24454
+    core.available = true
+    return core
+}
+
+/// The payloads for `to` on `channel` among `actions`.
+fn payloads(actions: List<Action>, to: Uuid, channel: str) -> List<List<u8>> {
+    var all = List<List<u8>>()
+    for action in actions {
+        if let Action.Payload(who, name, data) = action {
+            if who == to and name == channel {
+                all.push(data.copy())
+            }
+        }
+    }
+    return all
+}
+
+fn datagrams(actions: List<Action>, peer: u64) -> List<List<u8>> {
+    var all = List<List<u8>>()
+    for action in actions {
+        if let Action.Datagram(to, data) = action {
+            if to == peer {
+                all.push(data.copy())
+            }
+        }
+    }
+    return all
+}
+
+fn chats(actions: List<Action>) -> String {
+    var all = List<String>()
+    for action in actions {
+        match action {
+            Action.Chat(_, spans, _) => all.push(words(spans)),
+            Action.Report(_, spans, _) => all.push(words(spans)),
+            _ => {},
+        }
+    }
+    return all.join(" / ")
+}
+
+fn words(spans: List<Span>) -> String {
+    var text = String()
+    for span in spans {
+        text.push_str(span.text)
+    }
+    return text
+}
+
+fn kicks(actions: List<Action>) -> List<Uuid> {
+    var all = List<Uuid>()
+    for action in actions {
+        if let Action.Kick(who, _) = action {
+            all.push(who)
+        }
+    }
+    return all
+}
+
+fn wrapped(fake: Fake, packet: ClientPacket) -> List<u8> {
+    let cipher = fake.cipher else panic("no secret")
+    return client_envelope(fake.connection, cipher.seal(encode_client_packet(packet)))
+}
+
+fn opened(fake: Fake, datagram: List<u8>) -> List<u8> {
+    let cipher = fake.cipher else panic("no secret")
+    return cipher.open(open_server_envelope(datagram)!)!
+}
+
+/// Takes the secret out of the actions.
+fn take_secret(fake: mut Fake, actions: List<Action>) {
+    let data = payloads(actions, fake.who, CH_SECRET)
+    assert(data.len() == 1)
+    let info = decode_secret(data[0], fake.version)!
+    fake.connection = if fake.version < 21 { fake.who } else { info.connection }
+    fake.cipher = some(Cipher.new(info.secret.copy(), fake.version == 18)!)
+}
+
+/// Joins a player and runs their voice handshake to the end.
+fn connect(core: mut Core, n: u64, now: i64, version: i32 = 21) -> Fake {
+    var fake = Fake { who: id(n), peer: 100 + n, version: version, connection: Uuid.nil() }
+    core.join(fake.who, "p{n}", Perms {}, now)
+    core.payload(fake.who, String(CH_REQUEST_SECRET), encode_request_secret(version), now)
+    take_secret(mut fake, core.take())
+    reconnect(mut core, fake, now)
+    return fake
+}
+
+fn reconnect(core: mut Core, fake: Fake, now: i64) {
+    core.datagram(fake.peer, wrapped(fake, ClientPacket.Authenticate), false, now)
+    let answer = datagrams(core.take(), fake.peer)
+    assert(answer.len() == 1)
+    let body = opened(fake, answer[0])
+    assert(body[0] == 6)
+    core.datagram(fake.peer, wrapped(fake, ClientPacket.ConnectionCheck(body[1..].copy())), false, now)
+    let done = datagrams(core.take(), fake.peer)
+    assert(done.len() == 1 and opened(fake, done[0]) == hex("0a"))
+}
+
+fn speak(core: mut Core, fake: Fake, now: i64) -> List<Action> {
+    core.datagram(fake.peer, wrapped(fake, ClientPacket.Mic(hex("0102"), 1, false)), false, now)
+    return core.take()
+}
+
+fn caller(fake: Fake, admin: bool = false) -> Caller {
+    return Caller { id: some(fake.who), name: String("x"), admin: admin }
+}
+
+@test
+fn the_handshake_connects_and_routes() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    let out = speak(mut core, a, 10)
+    let got = datagrams(out, b.peer)
+    assert(got.len() == 1 and opened(b, got[0])[0] == 2)
+    assert(datagrams(out, a.peer).is_empty())
+    // Audio that waited too long is dropped, keep-alives aren't.
+    core.datagram(a.peer, wrapped(a, ClientPacket.Mic(hex("01"), 2, false)), true, 20)
+    assert(core.take().is_empty())
+    // Another endpoint can't speak for the connection.
+    core.datagram(999, wrapped(a, ClientPacket.Mic(hex("01"), 3, false)), false, 30)
+    assert(core.take().is_empty())
+}
+
+@test
+fn a_wrong_nonce_or_endpoint_connects_nothing() {
+    var core = server(Config {})
+    var a = Fake { who: id(1), peer: 101, connection: Uuid.nil() }
+    core.join(a.who, String("a"), Perms {}, 0)
+    core.payload(a.who, String(CH_REQUEST_SECRET), encode_request_secret(21), 0)
+    take_secret(mut a, core.take())
+    core.datagram(101, wrapped(a, ClientPacket.Authenticate), false, 0)
+    let nonce_given = opened(a, datagrams(core.take(), 101)[0])[1..].copy()
+    core.datagram(101, wrapped(a, ClientPacket.ConnectionCheck([0; 16])), false, 0)
+    assert(core.take().is_empty())
+    core.datagram(102, wrapped(a, ClientPacket.ConnectionCheck(nonce_given.copy())), false, 0)
+    assert(core.take().is_empty())
+    core.datagram(101, wrapped(a, ClientPacket.ConnectionCheck(nonce_given)), false, 0)
+    assert(datagrams(core.take(), 101).len() == 1)
+}
+
+@test
+fn requests_are_checked_and_repeats_ignored() {
+    var core = server(Config {})
+    core.join(id(1), String("a"), Perms {}, 0)
+    core.payload(id(1), String(CH_REQUEST_SECRET), encode_request_secret(17), 0)
+    var out = core.take()
+    assert(chats(out).contains("compatibility 21") and payloads(out, id(1), CH_SECRET).is_empty() and payloads(out, id(1), CH_STATES).is_empty())
+    // Nothing voicechat goes to a client that hasn't passed.
+    core.join(id(2), String("b"), Perms {}, 0)
+    out = core.take()
+    assert(payloads(out, id(1), CH_STATE).is_empty())
+    core.payload(id(1), String(CH_REQUEST_SECRET), encode_request_secret(21), 0)
+    assert(payloads(core.take(), id(1), CH_SECRET).len() == 1)
+    core.payload(id(1), String(CH_REQUEST_SECRET), encode_request_secret(21), 1)
+    assert(payloads(core.take(), id(1), CH_SECRET).is_empty())
+    // Rubbish is dropped.
+    for channel in [CH_REQUEST_SECRET, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_SET_GROUP, CH_LEAVE_GROUP] {
+        core.payload(id(1), String(channel), hex("ffffff"), 2)
+    }
+    core.datagram(1, hex("ff00"), false, 3)
+    core.datagram(1, [], false, 3)
+}
+
+@test
+fn a_request_before_the_socket_opens_is_answered_later() {
+    var core = server(Config {})
+    core.available = false
+    core.join(id(1), String("a"), Perms {}, 0)
+    core.payload(id(1), String(CH_REQUEST_SECRET), encode_request_secret(21), 0)
+    assert(payloads(core.take(), id(1), CH_SECRET).is_empty())
+    core.available = true
+    core.resume()
+    assert(payloads(core.take(), id(1), CH_SECRET).len() == 1)
+}
+
+@test
+fn older_clients_are_refused_unless_compatibility_is_on() {
+    var strict = server(Config {})
+    strict.join(id(1), String("a"), Perms {}, 0)
+    strict.payload(id(1), String(CH_REQUEST_SECRET), encode_request_secret(18), 0)
+    assert(payloads(strict.take(), id(1), CH_SECRET).is_empty())
+    var core = server(Config { backwards_compatibility: true })
+    let old = connect(mut core, 1, 0, 18)
+    let six = connect(mut core, 2, 0, 20)
+    assert(datagrams(speak(mut core, old, 1), six.peer).len() == 1)
+    assert(datagrams(speak(mut core, six, 2), old.peer).len() == 1)
+}
+
+@test
+fn a_silent_connection_is_dropped_and_offered_a_new_secret() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    core.tick(1000)
+    assert(datagrams(core.take(), a.peer).len() == 1)
+    core.tick(9999)
+    assert(payloads(core.take(), a.who, CH_SECRET).is_empty())
+    core.datagram(a.peer, wrapped(a, ClientPacket.KeepAlive), false, 9999)
+    core.tick(15000)
+    assert(payloads(core.take(), a.who, CH_SECRET).is_empty())
+    core.tick(20000)
+    let out = core.take()
+    assert(payloads(out, a.who, CH_SECRET).len() == 1)
+    // The old secret is gone.
+    core.datagram(a.peer, wrapped(a, ClientPacket.Mic(hex("01"), 1, false)), false, 20001)
+    assert(core.take().is_empty())
+}
+
+@test
+fn too_many_datagrams_or_payloads_kick() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    var kicked = false
+    for _ in 0..600 {
+        core.datagram(a.peer, wrapped(a, ClientPacket.KeepAlive), false, 1)
+        if kicks(core.take()).contains(a.who) {
+            kicked = true
+            break
+        }
+    }
+    assert(kicked)
+    var other = server(Config {})
+    other.join(id(2), String("b"), Perms {}, 0)
+    for _ in 0..80 {
+        other.payload(id(2), String(CH_CLIENT_STATE), encode_client_state(false, false), 0)
+    }
+    assert(kicks(other.take()).is_empty())
+    other.payload(id(2), String(CH_CLIENT_STATE), encode_client_state(false, false), 0)
+    assert(kicks(other.take()) == [id(2)])
+}
+
+@test
+fn forced_voice_chat_kicks_only_those_without_it() {
+    var core = server(Config { force_voice_chat: true, login_timeout: 100 })
+    core.join(id(1), String("a"), Perms {}, 0)
+    core.join(id(2), String("b"), Perms {}, 0)
+    core.payload(id(2), String(CH_REQUEST_SECRET), encode_request_secret(21), 50)
+    core.tick(99)
+    assert(kicks(core.take()).is_empty())
+    core.tick(100)
+    assert(kicks(core.take()) == [id(1)])
+}
+
+@test
+fn state_changes_are_broadcast_once_and_on_quit() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    core.payload(a.who, String(CH_CLIENT_STATE), encode_client_state(true, false), 1)
+    assert(payloads(core.take(), b.who, CH_STATE).len() == 1)
+    core.payload(a.who, String(CH_CLIENT_STATE), encode_client_state(true, false), 2)
+    assert(payloads(core.take(), b.who, CH_STATE).is_empty())
+    core.permissions(a.who, Perms { speak: false })
+    let forced = decode_state(payloads(core.take(), b.who, CH_STATE)[0])!
+    assert(forced.force_muted and not forced.force_disabled)
+    assert(datagrams(speak(mut core, a, 3), b.peer).is_empty())
+    core.leave(a.who)
+    assert(payloads(core.take(), b.who, CH_REMOVE_STATE).len() == 1)
+    assert(not core.is_online(a.who))
+    core.datagram(a.peer, wrapped(a, ClientPacket.KeepAlive), false, 4)
+    assert(core.take().is_empty())
+}
+
+@test
+fn groups_live_as_long_as_their_members() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    core.payload(a.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("g"), password: some(String("pw")), kind: 0 }), 0)
+    var out = core.take()
+    let group = decode_group(payloads(out, b.who, CH_ADD_GROUP)[0])!
+    assert(group.has_password)
+    assert(payloads(out, a.who, CH_JOINED_GROUP) == [encode_joined_group(some(group.id), false)])
+    core.payload(b.who, String(CH_SET_GROUP), encode_set_group(JoinGroup { group: group.id, password: some(String("no")) }), 1)
+    assert(payloads(core.take(), b.who, CH_JOINED_GROUP) == [encode_joined_group(none, true)])
+    core.payload(b.who, String(CH_SET_GROUP), encode_set_group(JoinGroup { group: group.id, password: some(String("pw")) }), 2)
+    assert(payloads(core.take(), b.who, CH_JOINED_GROUP) == [encode_joined_group(some(group.id), false)])
+    // Joining one's own group is a no-op.
+    core.payload(b.who, String(CH_SET_GROUP), encode_set_group(JoinGroup { group: group.id, password: none }), 3)
+    assert(payloads(core.take(), b.who, CH_JOINED_GROUP).is_empty())
+    core.leave(a.who)
+    assert(payloads(core.take(), b.who, CH_REMOVE_GROUP).is_empty())
+    core.payload(b.who, String(CH_LEAVE_GROUP), [], 4)
+    out = core.take()
+    assert(payloads(out, b.who, CH_REMOVE_GROUP) == [encode_uuid(group.id)])
+    assert(core.all_groups().is_empty())
+}
+
+@test
+fn bad_group_names_and_missing_permissions_are_refused() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    core.payload(a.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String(" x"), password: none, kind: 0 }), 0)
+    assert(core.all_groups().is_empty())
+    core.permissions(a.who, Perms { groups: false })
+    _ = core.take()
+    core.payload(a.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("ok"), password: none, kind: 0 }), 1)
+    assert(chats(core.take()).contains("permission") and core.all_groups().is_empty())
+    var off = server(Config { enable_groups: false })
+    let b = connect(mut off, 2, 0)
+    off.payload(b.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("ok"), password: none, kind: 0 }), 1)
+    assert(off.all_groups().is_empty())
+    off.join_command(caller(b), String("ok"), none)
+    assert(chats(off.take()).contains("turned off"))
+}
+
+@test
+fn commands_report_their_errors() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    core.join(id(3), String("nomod"), Perms {}, 0)
+    core.help(caller(a))
+    assert(not chats(core.take()).contains("test"))
+    core.help(caller(a, admin: true))
+    assert(chats(core.take()).contains("/voicechat test <player>"))
+    core.invite(caller(a), b.who)
+    assert(chats(core.take()).contains("not in a group"))
+    core.join_command(Caller { id: none, name: String("Server"), admin: true }, String("x"), none)
+    assert(chats(core.take()).contains("Only a player"))
+    core.leave_command(caller(a))
+    assert(chats(core.take()).contains("not in a group"))
+    core.join_command(Caller { id: some(id(3)), name: String("n"), admin: false }, String("x"), none)
+    assert(chats(core.take()).contains("need the Simple Voice Chat mod"))
+    core.test(caller(a), b.who, 0)
+    assert(chats(core.take()).contains("permission"))
+    core.test(caller(a, admin: true), id(3), 0)
+    assert(chats(core.take()).contains("doesn't have"))
+    core.join_command(caller(a), String("nothing"), none)
+    assert(chats(core.take()).contains("no such group"))
+    for _ in 0..2 {
+        core.payload(a.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("twin"), password: some(String("a b")), kind: 0 }), 1)
+        core.payload(b.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("twin"), password: none, kind: 0 }), 1)
+    }
+    _ = core.take()
+    core.join_command(caller(a), String("twin"), none)
+    assert(chats(core.take()).contains("Several groups"))
+    assert(core.suggestions() == [String("twin")])
+    core.invite(caller(a), b.who)
+    let out = core.take()
+    var run = String()
+    for action in out {
+        if let Action.Chat(_, spans, _) = action {
+            for span in spans {
+                run.push_str(span.run)
+            }
+        }
+    }
+    assert(run.starts_with("/voicechat join ") and run.ends_with(" \"a b\""))
+}
+
+@test
+fn the_connection_test_reports_loss() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    core.test(caller(a, admin: true), b.who, 0)
+    assert(chats(core.take()).contains("Testing"))
+    core.test(caller(a, admin: true), b.who, 1)
+    assert(chats(core.take()).contains("already running"))
+    var now = 0i64
+    var pings = 0
+    var report = String()
+    while report.is_empty() and now < 10000 {
+        now += 50
+        core.datagram(b.peer, wrapped(b, ClientPacket.KeepAlive), false, now)
+        core.tick(now)
+        let out = core.take()
+        for datagram in datagrams(out, b.peer) {
+            let body = opened(b, datagram)
+            if body[0] == 7 {
+                pings += 1
+                // Every second ping comes back.
+                if pings % 2 == 0 {
+                    var r = Reader { data: body[1..].copy() }
+                    let ping = r.uuid()!
+                    core.datagram(b.peer, wrapped(b, ClientPacket.Ping(ping, 0)), false, now + 20)
+                }
+            }
+        }
+        report = chats(out)
+    }
+    assert(pings == 100 and report.contains("20 ms, 50% packet loss") and now <= 6100)
+}
+
+@test
+fn the_server_list_ping_is_answered_unencrypted() {
+    var core = server(Config {})
+    let body: List<u8> = [9; 24]
+    core.datagram(5, client_envelope(ping_id(), body), false, 0)
+    assert(datagrams(core.take(), 5) == [body.copy()])
+    var off = server(Config { allow_pings: false })
+    off.datagram(5, client_envelope(ping_id(), body), false, 0)
+    assert(off.take().is_empty())
+    core.datagram(5, client_envelope(ping_id(), [0; 25]), false, 0)
+    assert(core.take().is_empty())
+}
+
+@test
+fn a_saved_record_brings_voice_back() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    core.payload(a.who, String(CH_CLIENT_STATE), encode_client_state(true, false), 1)
+    core.payload(a.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("g"), password: none, kind: 1 }), 2)
+    let record = core.record(a.who)!
+    let groups = core.all_groups()
+    var next = server(Config {})
+    next.available = false
+    next.restore_group(groups[0].copy())
+    next.join(a.who, String("a"), Perms {}, 0)
+    next.restore(a.who, record)
+    next.available = true
+    next.resume()
+    let out = next.take()
+    assert(payloads(out, a.who, CH_SECRET).len() == 1 and payloads(out, a.who, CH_ADD_GROUP).len() == 1)
+    let mine = decode_states(payloads(out, a.who, CH_STATES)[0])![0].copy()
+    assert(mine.muted and mine.group == some(groups[0].id))
 }

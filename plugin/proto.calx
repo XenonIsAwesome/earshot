@@ -106,7 +106,9 @@ pub fn encode_request_secret(version: i32) -> List<u8> {
 
 pub fn decode_request_secret(data: List<u8>) -> i32 ! String {
     var r = Reader { data: data.copy() }
-    return try r.int()
+    let version = try r.int()
+    try done(r)
+    return version
 }
 
 /// The secret payload as clients of `version` read it: the older ones without the connection id.

@@ -27,6 +27,8 @@ pub const GROUPS_OFF: str = "Groups are turned off on this server."
 pub const NOT_IN_GROUP: str = "You're not in a group."
 pub const NO_SUCH_GROUP: str = "There's no such group."
 pub const WRONG_PASSWORD: str = "Wrong password for that group."
+pub const MAY_NOT_SPEAK: str = "You don't have permission to speak."
+pub const MAY_NOT_LISTEN: str = "You don't have permission to use voice chat."
 pub const LEFT_GROUP: str = "You left the group."
 
 /// The text a command's argument takes, quoted where Brigadier needs it.

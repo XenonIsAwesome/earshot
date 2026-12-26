@@ -6,7 +6,7 @@ module core
 import config.{Config}
 import crypto.{Cipher, KEY_LEN, nonce, random, random_uuid, same}
 import groups.{Group, kind_of, valid_name, valid_password}
-import messages.{GROUPS_OFF, LEFT_GROUP, NEED_MOD, NOT_IN_GROUP, NO_PERMISSION, NO_SUCH_GROUP, PLAYERS_ONLY, Span, UNAVAILABLE, WRONG_PASSWORD, argument, error, plain}
+import messages.{GROUPS_OFF, LEFT_GROUP, MAY_NOT_LISTEN, MAY_NOT_SPEAK, NEED_MOD, NOT_IN_GROUP, NO_PERMISSION, NO_SUCH_GROUP, PLAYERS_ONLY, Span, UNAVAILABLE, WRONG_PASSWORD, argument, error, plain}
 import proto.{CH_ADD_GROUP, CH_CLIENT_STATE, CH_CREATE_GROUP, CH_JOINED_GROUP, CH_LEAVE_GROUP, CH_PLAYER_STATE, CH_PLAYER_STATES, CH_REMOVE_GROUP, CH_REMOVE_STATE, CH_REQUEST_SECRET, CH_SECRET, CH_SET_GROUP, CH_STATE, CH_STATES, CH_UPDATE_STATE, COMPAT_2_5, COMPAT_2_6, COMPAT_VERSION, ClientPacket, MAX_OPUS, PlayerState, SecretInfo, Sound, decode_client_packet, decode_client_state, decode_create_group, decode_request_secret, decode_set_group, decode_update_state, encode_authenticate_ack, encode_connection_check_ack, encode_group, encode_group_sound, encode_joined_group, encode_keep_alive, encode_location_sound, encode_ping, encode_player_sound, encode_secret, encode_state, encode_states, encode_uuid, open_client_envelope, ping_id, server_envelope}
 import ratelimit.{RateLimiter}
 import routing.{Heard, Ranges, Spot, Voice, route}
@@ -21,6 +21,7 @@ const PING_SPACING: i64 = 45
 const PING_LINGER: i64 = 1000
 const PING_LIMIT: i64 = 6000
 const LOG_COOLDOWN: i64 = 10000
+const NOTICE_COOLDOWN: i64 = 30000
 /// The most bytes of a server list ping: an id and a time.
 const PING_BYTES: usize = 24
 
@@ -83,6 +84,8 @@ struct Session {
     deadline: i64? = none
     kicked: bool = false
     next_log: i64 = 0
+    /// When an older client may next be told what a permission keeps it from.
+    next_notice: i64 = 0
 }
 
 struct PingTest {
@@ -350,12 +353,13 @@ impl Core {
             self.warn_about(id, String("asked for a secret again; ignored"), now)
             return
         }
+        self.sessions[id].compat = some(version)
+        self.out.push(Action.Persist(id))
         if not self.available {
+            // `resume` sends the secret once the socket is open.
             self.warn_about(id, String("asked for a secret, but the voice socket isn't open"), now)
             return
         }
-        self.sessions[id].compat = some(version)
-        self.out.push(Action.Persist(id))
         self.start_voice(id)
     }
 
@@ -606,6 +610,9 @@ impl Core {
                 if link.peer != peer {
                     return
                 }
+                if legacy {
+                    self.explain(id, packet, now)
+                }
                 if self.sessions[id].udp.over(now) {
                     self.drop_voice(id)
                     self.sessions[id].kicked = true
@@ -623,6 +630,28 @@ impl Core {
                     _ => {},
                 }
             },
+        }
+    }
+
+    /// Clients before 2.6 don't know they can be force muted or disabled, so they're told above
+    /// the hotbar when it matters.
+    fn explain(mut self, id: Uuid, packet: ClientPacket, now: i64) {
+        if now < self.sessions[id].next_notice {
+            return
+        }
+        var text: str = ""
+        match packet {
+            ClientPacket.Mic(_, _, _) => if self.sessions[id].state.force_muted {
+                text = MAY_NOT_SPEAK
+            },
+            ClientPacket.KeepAlive => if self.sessions[id].state.force_disabled {
+                text = MAY_NOT_LISTEN
+            },
+            _ => {},
+        }
+        if not text.is_empty() {
+            self.sessions[id].next_notice = now + NOTICE_COOLDOWN
+            self.out.push(Action.Chat(id, error(String(text)), true))
         }
     }
 
@@ -947,6 +976,10 @@ impl Core {
 
     pub fn invite(mut self, caller: Caller, target: Uuid) {
         let id = self.with_mod(caller) else return
+        if not self.config.enable_groups {
+            self.refuse(caller, GROUPS_OFF)
+            return
+        }
         let group = self.sessions[id].state.group else {
             self.refuse(caller, NOT_IN_GROUP)
             return
