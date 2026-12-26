@@ -69,7 +69,12 @@ jobs:
           cd "$RUNNER_TEMP/svc"
           git fetch -q --depth 1 https://github.com/henkelmax/simple-voice-chat.git ${{ matrix.commit }}
           git checkout -q FETCH_HEAD
-          ./gradlew --no-daemon :fabric:build -x test
+          # Its build fetches scripts and libraries from hosts that are sometimes briefly down.
+          for attempt in 1 2 3; do
+            ./gradlew --no-daemon :fabric:build -x test && break
+            [ $attempt -lt 3 ] || exit 1
+            sleep 60
+          done
       - name: Real-client test
         run: |
           if [ -n "${{ matrix.commit }}" ]; then
