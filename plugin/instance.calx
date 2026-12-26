@@ -48,6 +48,8 @@ struct Instance {
     inbox: List<(u64, List<u8>)> = []
     /// Where the voice socket listens, how often it has failed to, and when to try again.
     address: String = String()
+    /// The one being tried: the same, or every IPv4 address where `[::]` can't be opened.
+    trying: String = String()
     failures: i32 = 0
     retry_at: i64? = none
 }
@@ -137,6 +139,7 @@ impl Instance {
         let address = listen_address(self.core.config.copy(), server_ip, server_port)
         let port = if self.core.config.port == -1 { server_port } else { self.core.config.port }
         self.core.port = i32.wrap(port)
+        self.trying = address.copy()
         self.address = address
         self.retry_at = none
         self.failures = 0
@@ -145,7 +148,7 @@ impl Instance {
 
     /// Asks for the voice socket. Whether it opened comes back as its first result.
     fn listen(mut self, c: LiveCtx) {
-        let address = self.address.copy()
+        let address = self.trying.copy()
         match c.async_udp_listen(address.copy(), SOCKET_CALLBACK) {
             ok(op) => {
                 self.socket = op.raw
@@ -268,6 +271,13 @@ impl Instance {
             },
         }
         if not result.ok {
+            if not self.core.available and self.trying.starts_with("[::]:") {
+                // A machine without IPv6 has no `[::]`.
+                self.trying = "0.0.0.0:{self.core.port}"
+                self.listen(c)
+                return
+            }
+            self.trying = self.address.copy()
             self.core.available = false
             if self.failures == 0 {
                 log(c, LOG_LEVEL_ERROR, "The voice socket failed, so voice chat doesn't work: {result.error}. Most often the UDP port is taken by another program or server; set another port in plugins/earshot/config.toml. Trying again now and then.")
@@ -278,7 +288,8 @@ impl Instance {
         if not self.core.available {
             self.core.available = true
             self.failures = 0
-            log(c, LOG_LEVEL_INFO, "Voice chat is ready on UDP port {self.core.port}")
+            let only = if self.trying == self.address { "" } else { " (IPv4 only, as [::] couldn't be opened)" }
+            log(c, LOG_LEVEL_INFO, "Voice chat is ready on UDP port {self.core.port}{only}")
             self.core.resume()
         }
         let now = self.clock.millis()

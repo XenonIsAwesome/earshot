@@ -40,7 +40,8 @@ pub const DEFAULT_TOML: str = #"
 port = 24454
 
 # The IP address to listen on. Empty uses server-ip from server.properties, or all addresses if
-# that's empty or a loopback address. "*" is all addresses. Only IP addresses, no host names.
+# that's empty or a loopback address. "*" is all addresses, IPv4 and IPv6. Only IP addresses, no
+# host names.
 bind_address = ""
 
 # How far normal speech and whispers carry, in blocks.
@@ -265,14 +266,14 @@ fn loopback(ip: String) -> bool {
 }
 
 /// Where to listen, as the server's UDP listener takes it, out of the settings and what
-/// server.properties says.
+/// server.properties says. Every address is `[::]`, which takes IPv4 too, as the game's port does.
 pub fn listen_address(c: Config, server_ip: String, server_port: i64) -> String {
     let port = if c.port == -1 { server_port } else { c.port }
     var ip = c.bind_address.copy()
     if ip.is_empty() {
-        ip = if server_ip.is_empty() or loopback(server_ip) or not is_ip(server_ip) { String("0.0.0.0") } else { server_ip.copy() }
+        ip = if server_ip.is_empty() or loopback(server_ip) or not is_ip(server_ip) { String("::") } else { server_ip.copy() }
     } else if ip == "*" {
-        ip = String("0.0.0.0")
+        ip = String("::")
     }
     if ip.contains(":") {
         return "[{ip}]:{port}"

@@ -286,13 +286,14 @@ fn settings_are_read_and_clamped() {
 @test
 fn where_to_listen() {
     let c = Config {}
-    assert(listen_address(c.copy(), String(), 25565) == "0.0.0.0:24454")
-    assert(listen_address(c.copy(), String("127.0.0.1"), 25565) == "0.0.0.0:24454")
+    assert(listen_address(c.copy(), String(), 25565) == "[::]:24454")
+    assert(listen_address(c.copy(), String("127.0.0.1"), 25565) == "[::]:24454")
     assert(listen_address(c.copy(), String("10.0.0.2"), 25565) == "10.0.0.2:24454")
     let (all, _) = read(String("port = -1\nbind_address = \"*\"\n"))
-    assert(listen_address(all, String("10.0.0.2"), 25599) == "0.0.0.0:25599")
+    assert(listen_address(all, String("10.0.0.2"), 25599) == "[::]:25599")
     let (six, _) = read(String("bind_address = \"::1\"\n"))
     assert(listen_address(six, String(), 25565) == "[::1]:24454")
+    assert(listen_address(c.copy(), String("0.0.0.0"), 25565) == "0.0.0.0:24454")
     assert(is_ip(String("192.168.0.1")) and is_ip(String("fe80::1")) and not is_ip(String("example.com")) and not is_ip(String("1.2.3")))
     assert(property(String("# c\nserver-ip = 1.2.3.4\n"), "server-ip") == some(String("1.2.3.4")))
     assert(property(String("a=1"), "b") == none)

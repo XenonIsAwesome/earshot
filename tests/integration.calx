@@ -9,7 +9,7 @@ import server.{PORT, Server, VOICE_PORT, build}
 import earshot.proto.{GroupInfo, PlayerState, TYPE_GROUP_SOUND, TYPE_LOCATION_SOUND, TYPE_PLAYER_SOUND, ping_id}
 import earshot.wire.{Writer}
 import std.fs.{absolute, write_text}
-import std.net.{Event, Udp}
+import std.net.{Address, Event, Udp, resolve}
 import std.uuid.{Uuid}
 
 const WAIT: i64 = 8000
@@ -456,6 +456,32 @@ fn contains_bytes(all: List<u8>, what: str) -> bool {
     return false
 }
 
+/// Where the machine has IPv6, voice answers on it as the game port does.
+fn ping_over_ipv6(w: World, ping: List<u8>, want: List<u8>) ! String {
+    let ok(udp) = w.net.bind_udp(String("::1"), 0) else {
+        println("  (no IPv6 here)")
+        return
+    }
+    let ok(ips) = resolve(String("::1")) else fail "no IPv6 address"
+    if let err(_) = udp.send_to(ping, Address { ip: ips[0], port: VOICE_PORT }) {
+        fail "can't send over IPv6"
+    }
+    var reply: List<u8> = []
+    let end = w.now() + 3000
+    while reply.is_empty() {
+        var events: List<Event> = []
+        w.net.poll(20, mut events)
+        while let d = udp.receive_from() {
+            reply = d.bytes.copy()
+        }
+        if w.now() > end {
+            fail "no answer to the ping over IPv6"
+        }
+    }
+    try check(reply == want, "the ping comes back over IPv6")
+    udp.close()
+}
+
 fn ping_and_garbage(w: mut World) ! String {
     println("server list ping, malformed input")
     let ok(udp) = w.net.bind_udp(String("127.0.0.1"), 0) else fail "no socket"
@@ -483,6 +509,7 @@ fn ping_and_garbage(w: mut World) ! String {
         }
     }
     try check(reply == inner.out, "the ping comes back")
+    try ping_over_ipv6(w, out.out.copy(), inner.out.copy())
     // Rubbish on the voice port and on the channels harms nothing.
     var junk = List<u8>()
     for n in 0usize..200usize {

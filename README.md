@@ -76,7 +76,7 @@ reload.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `port` | 24454 | UDP port for voice. -1 uses the Minecraft port's number |
-| `bind_address` | "" | IP address to listen on; "" uses `server-ip` or all addresses, "*" all |
+| `bind_address` | "" | IP address to listen on; "" uses `server-ip` or all addresses, "*" all (IPv4 and IPv6) |
 | `max_voice_distance` | 48.0 | How far speech carries, in blocks |
 | `whisper_distance` | 24.0 | How far a whisper carries |
 | `codec` | "VOIP" | Opus mode: `VOIP`, `AUDIO` or `RESTRICTED_LOWDELAY` |

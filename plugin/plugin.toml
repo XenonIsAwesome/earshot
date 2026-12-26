@@ -29,7 +29,7 @@ license_or_permission = "MIT. An independent implementation of the protocol with
 [[directory.compatibility]]
 mc_version = "26.4.1"
 protocol = 779
-calcite_version = "0.1.0"
+calcite_version = "1.0.0"
 
 [directory.compatibility.players]
 mod = "Simple Voice Chat"
