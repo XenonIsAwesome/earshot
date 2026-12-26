@@ -150,8 +150,13 @@ fn lifecycle(root: String, bundle: String) ! String {
     println("a taken port, /restart")
     var w = try World.new(PORT, VOICE_PORT)
     let ok(holder) = w.net.bind_udp(String("127.0.0.1"), VOICE_PORT) else fail "can't hold the voice port"
+    // Its IPv6 port too, where the machine has IPv6.
+    var holder6: Udp? = none
+    if let ok(udp) = w.net.bind_udp(String("::1"), VOICE_PORT) {
+        holder6 = some(udp)
+    }
     var s = try Server.start(root.copy(), "{root}/run/lifecycle", bundle, "", "Trying again", true)
-    match restarted(mut w, s, holder) {
+    match restarted(mut w, s, holder, holder6) {
         ok => try s.stop(),
         err(e) => {
             try s.stop()
@@ -160,12 +165,17 @@ fn lifecycle(root: String, bundle: String) ! String {
     }
 }
 
-fn restarted(w: mut World, s: Server, holder: Udp) ! String {
+fn restarted(w: mut World, s: Server, holder: Udp, holder6: Udp?) ! String {
     try check(s.log().contains("offline mode"), "the offline mode warning")
     try check(s.log().contains("The voice socket failed") or s.log().contains("Couldn't open the voice socket"), "the bind failure is logged")
     try check(s.count("Voice chat is ready") == 0, "no voice while the port is taken")
     holder.close()
     try s.wait_log("Voice chat is ready", 1, 30000)
+    if let held = holder6 {
+        try s.wait_log("No voice over IPv6", 1, 5000)
+        held.close()
+        try s.wait_log("Voice chat over IPv6 is ready", 1, 60000)
+    }
     let a = try join_voice(mut w, "Alice")
     let b = try join_voice(mut w, "Bob")
     w.clients[a].create_group(w.net, String("Stays"), none, 0)
