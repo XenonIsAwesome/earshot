@@ -892,3 +892,60 @@ fn whom_a_spectator_watches_is_saved() {
     next.place(a.who, at(0.0), false)
     assert(next.record(a.who)!.camera == none)
 }
+
+@test
+fn without_the_listen_permission_a_player_neither_hears_nor_is_heard() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    let b = connect(mut core, 2, 0)
+    assert(not datagrams(speak(mut core, a, 10), b.peer).is_empty())
+    core.permissions(a.who, Perms { listen: false })
+    let told = payloads(core.take(), b.who, CH_STATE)
+    assert(told.len() == 1 and decode_state(told[0])!.force_disabled)
+    assert(datagrams(speak(mut core, a, 20), b.peer).is_empty())
+    assert(datagrams(speak(mut core, b, 30), a.peer).is_empty())
+    core.permissions(a.who, Perms {})
+    _ = core.take()
+    assert(not datagrams(speak(mut core, b, 40), a.peer).is_empty())
+}
+
+@test
+fn permissions_are_asked_again_every_half_second() {
+    var core = server(Config {})
+    assert(core.wants_permissions(1000))
+    assert(not core.wants_permissions(1499))
+    assert(core.wants_permissions(1500))
+    assert(not core.wants_permissions(1501))
+}
+
+@test
+fn commands_about_players_without_voice_and_with_groups_off() {
+    var core = server(Config {})
+    let a = connect(mut core, 1, 0)
+    core.join(id(3), String("nomod"), Perms {}, 0)
+    core.payload(a.who, String(CH_CREATE_GROUP), encode_create_group(CreateGroup { name: String("g"), password: none, kind: 0 }), 1)
+    _ = core.take()
+    core.invite(caller(a), id(3))
+    let out = core.take()
+    assert(chats(out).contains("doesn't have"))
+    for action in out {
+        if let Action.Chat(to, _, _) = action {
+            assert(to != id(3))
+        }
+    }
+    // The mod, but no voice connection yet.
+    core.join(id(4), String("silent"), Perms {}, 0)
+    core.announced(id(4))
+    core.payload(id(4), String(CH_REQUEST_SECRET), encode_request_secret(21), 0)
+    _ = core.take()
+    core.test(caller(a, admin: true), id(4), 0)
+    assert(chats(core.take()).contains("isn't connected"))
+
+    var off = server(Config { enable_groups: false })
+    let b = connect(mut off, 1, 0)
+    let c = connect(mut off, 2, 0)
+    off.invite(caller(b), c.who)
+    assert(chats(off.take()).contains("turned off"))
+    off.leave_command(caller(b))
+    assert(chats(off.take()).contains("turned off"))
+}
